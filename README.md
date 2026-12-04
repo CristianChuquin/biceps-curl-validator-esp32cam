@@ -26,6 +26,8 @@ Low-cost system that classifies each repetition of a unilateral dumbbell biceps 
  └───────────────────────────────┘                     └────────────────────────────────────┘
 ```
 
+![Data flow](docs/architecture.svg)
+
 ## Classification criteria (exact thresholds in `pc/monitor_curl.py`)
 
 | Variable | Definition | Correct repetition |
@@ -35,6 +37,8 @@ Low-cost system that classifies each repetition of a unilateral dumbbell biceps 
 | Trunk sway | change of the hip→shoulder angle from the vertical, relative to the start posture | **≤ 10°** |
 | Elbow drift | change of the elbow–shoulder–hip angle, relative to the start posture | **≤ 25°** |
 | Visibility | landmark confidence ≥ 0.5 | arm never lost for more than **1.0 s** |
+
+![Elbow angle thresholds](docs/elbow_flexion_thresholds.svg)
 
 A repetition is **correct only if every criterion is met**. A direction change of 20° (`REBOTE`) detects half repetitions.
 
@@ -98,7 +102,7 @@ Frame the camera so that **shoulder, elbow, wrist and hip** of the working arm a
 firmware/curl_esp32cam/curl_esp32cam.ino   ESP32-CAM firmware (Arduino, ESP32 core 3.x)
 pc/monitor_curl.py                         Pose monitor (Python, OpenCV, MediaPipe)
 pc/requirements.txt                        Python dependencies
-docs/                                      Wiring diagram and figures
+docs/                                      Figures: architecture, elbow-angle thresholds, dumbbell
 ```
 
 ## References
