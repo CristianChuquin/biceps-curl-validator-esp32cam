@@ -61,7 +61,11 @@ A repetition is **correct only if every criterion is met**. A direction change o
 | Laptop (Windows 11) | Pose estimation and user interface |
 | 3 kg dumbbell, neon lime coating | Load (the analysis does not depend on the weight) |
 
+![Operating circuit](docs/wiring_operating_circuit.svg)
+
 ### Programming the ESP32-CAM through a regular ESP32
+
+![Programming bridge](docs/wiring_programming_bridge.svg)
 
 | ESP32 (bridge) | ESP32-CAM |
 |---|---|
@@ -102,7 +106,7 @@ Frame the camera so that **shoulder, elbow, wrist and hip** of the working arm a
 firmware/curl_esp32cam/curl_esp32cam.ino   ESP32-CAM firmware (Arduino, ESP32 core 3.x)
 pc/monitor_curl.py                         Pose monitor (Python, OpenCV, MediaPipe)
 pc/requirements.txt                        Python dependencies
-docs/                                      Figures: architecture, elbow-angle thresholds, dumbbell
+docs/                                      Figures: architecture, wiring, elbow-angle thresholds, dumbbell
 ```
 
 ## References
