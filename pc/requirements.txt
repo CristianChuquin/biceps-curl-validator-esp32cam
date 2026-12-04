@@ -1,0 +1,4 @@
+opencv-python
+mediapipe  # uses the legacy mp.solutions.pose API
+numpy
+requests

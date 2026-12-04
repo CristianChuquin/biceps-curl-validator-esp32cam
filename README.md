@@ -1,0 +1,107 @@
+# Biceps Curl Validator — ESP32-CAM + MediaPipe Pose
+
+Low-cost system that classifies each repetition of a unilateral dumbbell biceps curl as **correct** or **incorrect** and gives immediate light and sound feedback.
+
+- **Course:** Biomechanics of Gait (ECBI1020), Yachay Tech University, semester II-2026
+- **Student:** Cristian Chuquin Meneses
+- **Instructor:** MSc. Kevin Landázuri Cortez
+- **System design and source code:** Luis Tobar, Bioelectronics Laboratory, Yachay Tech
+
+> The firmware (`firmware/`) and the pose monitor (`pc/`) were written by **Luis Tobar** and are published here with attribution, as part of the final course project. Documentation, figures and the report are by Cristian Chuquin.
+
+---
+
+## How it works
+
+```
+ ESP32-CAM (AI Thinker, OV2640)                         Laptop (Python)
+ ┌───────────────────────────────┐   Wi-Fi AP          ┌────────────────────────────────────┐
+ │ Soft-AP "CurlMonitor"         │   192.168.4.1       │ 1. MJPEG reader (auto-reconnect)    │
+ │ :81 /stream  MJPEG 480x320 ───┼────────────────────▶│ 2. Rotate 180° + mirror correction  │
+ │ :80 /ok /error /done /start ◀─┼─────────────────────│ 3. MediaPipe Pose: shoulder, elbow, │
+ │ FreeRTOS queue (8 events)     │   HTTP GET          │    wrist, hip                       │
+ │ GPIO14 green LED              │                     │ 4. Angles + EMA smoothing (α = 0.5) │
+ │ GPIO15 red LED                │                     │ 5. State machine DOWN ↔ IN_REP      │
+ │ GPIO13 buzzer                 │                     │ 6. Verdict → /ok or /error          │
+ └───────────────────────────────┘                     └────────────────────────────────────┘
+```
+
+## Classification criteria (exact thresholds in `pc/monitor_curl.py`)
+
+| Variable | Definition | Correct repetition |
+|---|---|---|
+| Elbow angle θ | ∠(shoulder − elbow, wrist − elbow); 180° = full extension | starts above **140°**, goes below **65°**, returns above **140°** |
+| Duration | time from θ < 120° until θ > 140° again | **1.0 s ≤ t ≤ 8.0 s** |
+| Trunk sway | change of the hip→shoulder angle from the vertical, relative to the start posture | **≤ 10°** |
+| Elbow drift | change of the elbow–shoulder–hip angle, relative to the start posture | **≤ 25°** |
+| Visibility | landmark confidence ≥ 0.5 | arm never lost for more than **1.0 s** |
+
+A repetition is **correct only if every criterion is met**. A direction change of 20° (`REBOTE`) detects half repetitions.
+
+| Event | LEDs | Buzzer |
+|---|---|---|
+| Ready / start (`/start`) | 2 blinks | 2 beeps |
+| Correct repetition (`/ok`) | green | 1 high beep |
+| Incorrect repetition (`/error`) | red | 3 low beeps |
+| Set complete (`/done`) | alternating | 3-note melody |
+
+## Hardware
+
+| Part | Role |
+|---|---|
+| ESP32-CAM AI Thinker (OV2640 camera) | Video capture, Wi-Fi access point, LED/buzzer control |
+| NodeMCU ESP-32S (ESP32-WROOM-32) | USB-to-serial bridge to program the ESP32-CAM |
+| Green LED + 220 Ω (GPIO 14), red LED + 220 Ω (GPIO 15) | Visual verdict |
+| Active buzzer (GPIO 13) | Sound verdict |
+| Breadboards, Dupont wires, alligator clips, USB-C cable | Assembly and power |
+| Laptop (Windows 11) | Pose estimation and user interface |
+| 3 kg dumbbell | Load (the analysis does not depend on the weight) |
+
+### Programming the ESP32-CAM through a regular ESP32
+
+| ESP32 (bridge) | ESP32-CAM |
+|---|---|
+| 5V | 5V |
+| GND | GND |
+| RX | U0R |
+| TX | U0T |
+| — | IO0 → GND (flash mode; remove after uploading) |
+
+## Setup
+
+### Firmware
+1. Arduino IDE 2.3.x → *Preferences* → *Additional boards manager URLs*: `https://dl.espressif.com/dl/package_esp32_index.json`
+2. *Boards Manager* → install **esp32 by Espressif Systems** (tested with 3.3.12).
+3. Board **AI Thinker ESP32-CAM**, **PSRAM: Enabled**, **Partition scheme: Huge APP**.
+4. Open `firmware/curl_esp32cam/curl_esp32cam.ino` and upload. Serial monitor at 115200 baud.
+
+### PC monitor
+```bash
+pip install -r pc/requirements.txt
+# connect the laptop to the Wi-Fi network "CurlMonitor" (password set in the firmware)
+python pc/monitor_curl.py --reps 7 --brazo der
+```
+Options: `--ip` (default 192.168.4.1), `--reps` (target repetitions), `--brazo auto|izq|der` (arm to track).
+Keyboard: `q` quit · `r` reset · `+`/`−` target reps · `b` arm · `v` rotate 180° · `h` mirror.
+
+Frame the camera so that **shoulder, elbow, wrist and hip** of the working arm are visible (`http://192.168.4.1/` shows a framing page).
+
+## Known limitations
+- 2-D analysis from a single camera: the measured angle depends on the camera position.
+- About 10 frames per second on the ESP32-CAM stream.
+- Fixed thresholds, not tuned per person.
+- The program shows each repetition on screen and console but does not save data to a file.
+- Message text: when the elbow moves away from the trunk the screen says *"codo pegado al cuerpo"* ("keep the elbow close to the body" is meant).
+
+## Repository layout
+```
+firmware/curl_esp32cam/curl_esp32cam.ino   ESP32-CAM firmware (Arduino, ESP32 core 3.x)
+pc/monitor_curl.py                         Pose monitor (Python, OpenCV, MediaPipe)
+pc/requirements.txt                        Python dependencies
+docs/                                      Wiring diagram and figures
+```
+
+## References
+- Bazarevsky, V., et al. (2020). *BlazePose: On-device real-time body pose tracking*. arXiv:2006.10204.
+- Lugaresi, C., et al. (2019). *MediaPipe: A framework for building perception pipelines*. arXiv:1906.08172.
+- Espressif Systems. *Arduino core for the ESP32*. https://github.com/espressif/arduino-esp32
