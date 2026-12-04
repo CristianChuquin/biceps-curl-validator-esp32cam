@@ -59,7 +59,7 @@ A repetition is **correct only if every criterion is met**. A direction change o
 | Active buzzer (GPIO 13) | Sound verdict |
 | Breadboards, Dupont wires, alligator clips, USB-C cable | Assembly and power |
 | Laptop (Windows 11) | Pose estimation and user interface |
-| 3 kg dumbbell | Load (the analysis does not depend on the weight) |
+| 3 kg dumbbell, neon lime coating | Load (the analysis does not depend on the weight) |
 
 ### Programming the ESP32-CAM through a regular ESP32
 
