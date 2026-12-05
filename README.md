@@ -107,9 +107,13 @@ firmware/curl_esp32cam/curl_esp32cam.ino   ESP32-CAM firmware (Arduino, ESP32 co
 pc/monitor_curl.py                         Pose monitor (Python, OpenCV, MediaPipe)
 pc/requirements.txt                        Python dependencies
 docs/                                      Figures: architecture, wiring, elbow-angle thresholds, dumbbell
+LICENSE                                    MIT License
 ```
 
 ## References
 - Bazarevsky, V., et al. (2020). *BlazePose: On-device real-time body pose tracking*. arXiv:2006.10204.
 - Lugaresi, C., et al. (2019). *MediaPipe: A framework for building perception pipelines*. arXiv:1906.08172.
 - Espressif Systems. *Arduino core for the ESP32*. https://github.com/espressif/arduino-esp32
+
+## License
+Released under the [MIT License](LICENSE). The firmware and the pose monitor are the work of **Luis Tobar** (Bioelectronics Laboratory, Yachay Tech) and are published with his authorisation; please keep this attribution if you reuse them.
