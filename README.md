@@ -14,7 +14,7 @@ Low-cost system that classifies each repetition of a unilateral dumbbell biceps 
 ## How it works
 
 ```
- ESP32-CAM (AI Thinker, OV2640)                         Laptop (Python)
+ ESP32-CAM (AI Thinker, OV3660)                         Laptop (Python)
  ┌───────────────────────────────┐   Wi-Fi AP          ┌────────────────────────────────────┐
  │ Soft-AP "CurlMonitor"         │   192.168.4.1       │ 1. MJPEG reader (auto-reconnect)    │
  │ :81 /stream  MJPEG 480x320 ───┼────────────────────▶│ 2. Rotate 180° + mirror correction  │
@@ -34,13 +34,13 @@ Low-cost system that classifies each repetition of a unilateral dumbbell biceps 
 |---|---|---|
 | Elbow angle θ | ∠(shoulder − elbow, wrist − elbow); 180° = full extension | starts above **140°**, goes below **65°**, returns above **140°** |
 | Duration | time from θ < 120° until θ > 140° again | **1.0 s ≤ t ≤ 8.0 s** |
-| Trunk sway | change of the hip→shoulder angle from the vertical, relative to the start posture | **≤ 10°** |
-| Elbow drift | change of the elbow–shoulder–hip angle, relative to the start posture | **≤ 25°** |
+| Trunk sway | absolute change of the hip→shoulder angle from the vertical, relative to the start posture (leaning forward or back) | **≤ 10°** |
+| Elbow drift | increase of the elbow–shoulder–hip angle, relative to the start posture (only the elbow moving *away* from the trunk is penalised) | **≤ 25°** |
 | Visibility | landmark confidence ≥ 0.5 | arm never lost for more than **1.0 s** |
 
 ![Elbow angle thresholds](docs/elbow_flexion_thresholds.svg)
 
-A repetition is **correct only if every criterion is met**. A direction change of 20° (`REBOTE`) detects half repetitions.
+A repetition is **correct only if every criterion is met**. Half repetitions are detected with `REBOTE` = 20°: if, while lowering, θ closes again by more than 20° before reaching 140°, the repetition is judged incomplete.
 
 | Event | LEDs | Buzzer |
 |---|---|---|
@@ -53,7 +53,7 @@ A repetition is **correct only if every criterion is met**. A direction change o
 
 | Part | Role |
 |---|---|
-| ESP32-CAM AI Thinker (OV2640 camera) | Video capture, Wi-Fi access point, LED/buzzer control |
+| ESP32-CAM AI Thinker (camera module marked OV3660; the firmware auto-detects the sensor) | Video capture, Wi-Fi access point, LED/buzzer control |
 | NodeMCU ESP-32S (ESP32-WROOM-32) | USB-to-serial bridge to program the ESP32-CAM |
 | Green LED + 220 Ω (GPIO 14), red LED + 220 Ω (GPIO 15) | Visual verdict |
 | Active buzzer (GPIO 13) | Sound verdict |
