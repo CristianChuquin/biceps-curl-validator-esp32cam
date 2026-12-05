@@ -87,10 +87,21 @@ A repetition is **correct only if every criterion is met**. Half repetitions are
 ```bash
 pip install -r pc/requirements.txt
 # connect the laptop to the Wi-Fi network "CurlMonitor" (password set in the firmware)
-python pc/monitor_curl.py --reps 7 --brazo der
+python pc/monitor_curl.py --reps 7 --brazo der --etiqueta correcta
 ```
-Options: `--ip` (default 192.168.4.1), `--reps` (target repetitions), `--brazo auto|izq|der` (arm to track).
-Keyboard: `q` quit · `r` reset · `+`/`−` target reps · `b` arm · `v` rotate 180° · `h` mirror.
+Options: `--ip` (default 192.168.4.1), `--reps` (target repetitions), `--brazo auto|izq|der` (arm to track), `--etiqueta correcta|balanceo|codo_separado|rapida|media_rep` (true label of the first set; asked in the console if omitted), `--datos` (folder for the CSV files), `--sin-datos` (do not save data).
+Keyboard: `q` quit · `r` new set · `e` next label (also opens a new set) · `+`/`−` target reps · `b` arm · `v` rotate 180° · `h` mirror.
+
+### Data logging for validation (v4)
+Each session writes three CSV files to `pc/datos_validacion/` (never overwritten; every row is flushed to disk at once):
+
+| File | One row per | Main columns |
+|---|---|---|
+| `reps_*.csv` | repetition | set, true label (chosen **before** the set), minimum elbow angle, maximum trunk sway, maximum elbow drift, duration, verdict, reason, live warning, video gap during the repetition, how it ended |
+| `frames_*.csv` | processed image | elbow angle, trunk sway, elbow drift, state, processing latency (JPEG arrival → verdict) |
+| `comandos_*.csv` | command to the ESP32 | event, round-trip time of the HTTP request |
+
+The display is shown at twice the stream size with larger text (`ESCALA_PANTALLA`, `LETRA`). Pose estimation still runs on the original 480×320 image, and **the classification rules and thresholds are unchanged from v3**.
 
 Frame the camera so that **shoulder, elbow, wrist and hip** of the working arm are visible (`http://192.168.4.1/` shows a framing page).
 
@@ -98,13 +109,12 @@ Frame the camera so that **shoulder, elbow, wrist and hip** of the working arm a
 - 2-D analysis from a single camera: the measured angle depends on the camera position.
 - About 10 frames per second on the ESP32-CAM stream.
 - Fixed thresholds, not tuned per person.
-- The program shows each repetition on screen and console but does not save data to a file.
-- Message text: when the elbow moves away from the trunk the screen says *"codo pegado al cuerpo"* ("keep the elbow close to the body" is meant).
+- v3 did not save data and showed *"codo pegado al cuerpo"* when the elbow moved away from the trunk; v4 saves the CSV files above and shows *"pega el codo al cuerpo"* ("keep the elbow close to the body").
 
 ## Repository layout
 ```
 firmware/curl_esp32cam/curl_esp32cam.ino   ESP32-CAM firmware (Arduino, ESP32 core 3.x)
-pc/monitor_curl.py                         Pose monitor (Python, OpenCV, MediaPipe)
+pc/monitor_curl.py                         Pose monitor (Python, OpenCV, MediaPipe); v4 adds CSV logging
 pc/requirements.txt                        Python dependencies
 docs/                                      Figures: architecture, wiring, elbow-angle thresholds, dumbbell
 LICENSE                                    MIT License
@@ -116,4 +126,4 @@ LICENSE                                    MIT License
 - Espressif Systems. *Arduino core for the ESP32*. https://github.com/espressif/arduino-esp32
 
 ## License
-Released under the [MIT License](LICENSE). The firmware and the pose monitor are the work of **Luis Tobar** (Bioelectronics Laboratory, Yachay Tech) and are published with his authorisation; please keep this attribution if you reuse them.
+Released under the [MIT License](LICENSE). The firmware and the pose monitor are the work of **Luis Tobar** (Bioelectronics Laboratory, Yachay Tech) and are published with his authorisation; please keep this attribution if you reuse them. Version 4 of the monitor (CSV logging and large display) was added by Cristian Chuquin.

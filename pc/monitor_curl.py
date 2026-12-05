@@ -1,6 +1,6 @@
 """
 =====================================================================
- MONITOR DE CURL DE BÍCEPS CON ESP32-CAM + MEDIAPIPE POSE  (v3)
+ MONITOR DE CURL DE BÍCEPS CON ESP32-CAM + MEDIAPIPE POSE  (v4)
 =====================================================================
  Qué hace este programa:
   1. Recibe el video del ESP32-CAM por WiFi con un lector propio
@@ -12,16 +12,33 @@
   6. CADA repetición mal hecha (por cualquier motivo) enciende el LED
      rojo y hace sonar el buzzer. Las correctas, LED verde + bip.
   7. Todas las opciones se manejan con BOTONES en pantalla (clic).
+  8. (v4) GUARDA LOS DATOS para la validación, en la carpeta
+     datos_validacion/ junto a este archivo, tres CSV por sesión:
+       reps_*.csv     una fila por repetición (serie, etiqueta real,
+                      ángulos, duración, veredicto, motivo, cortes de video)
+       frames_*.csv   una fila por imagen (ángulo del codo, balanceo,
+                      separación del codo, latencia de procesamiento)
+       comandos_*.csv cada orden enviada al ESP32 y su tiempo de ida y vuelta
+     La etiqueta real (lo que el participante VA a hacer) se elige antes
+     de cada serie; cambiarla abre una serie nueva.
+  9. (v4) Pantalla al doble de tamaño y letras grandes (accesibilidad).
+
+ v1-v3: Luis Tobar (Laboratorio de Bioelectrónica, Yachay Tech).
+ v4: registro de datos y pantalla grande, Cristian Chuquín. Los criterios
+     de clasificación y los umbrales NO cambian respecto a v3.
 
  Uso:
-    python monitor_curl.py --ip 192.168.1.50 --reps 10
+    python monitor_curl.py --reps 7 --brazo der --etiqueta correcta
 =====================================================================
 """
 import argparse    # Leer opciones de la línea de comandos (--ip, --reps, --brazo)
+import csv         # (v4) Guardar los datos en archivos CSV
 import math        # Funciones matemáticas
+import os          # (v4) Carpeta de datos
 import queue       # Cola de órdenes para el ESP32
 import threading   # Hilos: tareas en paralelo
 import time        # Medir tiempos
+from datetime import datetime   # (v4) Hora legible en los CSV
 
 import cv2                 # OpenCV: decodificar imágenes, dibujar y mostrar la ventana
 import mediapipe as mp     # MediaPipe: detección de la pose del cuerpo
@@ -60,6 +77,17 @@ TIEMPO_MENSAJE = 2.0     # Segundos que se muestra cada mensaje
 TIEMPO_PERDIDO = 1.0     # Segundos sin ver el brazo para dar la rep por perdida
 TIEMPO_SIN_VIDEO = 1.5   # Segundos sin imágenes para mostrar "SIN VIDEO"
 VENTANA = "Curl Monitor - ESP32-CAM"   # Título de la ventana
+
+# =====================================================================
+#  (v4) PANTALLA GRANDE Y DATOS DE VALIDACIÓN
+# =====================================================================
+ESCALA_PANTALLA = 2      # La imagen de 480x320 se muestra al doble (960x640)
+LETRA = 1.0              # Multiplicador extra del tamaño de letra (sube a 1.2 si aún se ve pequeña)
+CARPETA_DATOS = os.path.join(os.path.dirname(os.path.abspath(__file__)), "datos_validacion")
+# Etiqueta real de cada serie: lo que el participante VA a hacer (se anota ANTES)
+ETIQUETAS = ["correcta", "balanceo", "codo_separado", "rapida", "media_rep"]
+NOMBRE_ETIQUETA = {"correcta": "CORRECTA", "balanceo": "BALANCEO", "codo_separado": "CODO SEPARADO",
+                   "rapida": "RAPIDA", "media_rep": "MEDIA REP"}
 
 LM = mp.solutions.pose.PoseLandmark
 # Puntos de cada brazo: hombro, codo, muñeca, cadera ("izq"/"der" = brazos de la persona)
@@ -121,13 +149,73 @@ def corregir_imagen(frame, rotar_180, espejo):
 
 
 # =====================================================================
+#  (v4) REGISTRO DE DATOS EN CSV
+#  Cada sesión crea sus propios archivos (nunca sobrescribe otros).
+#  Se escribe y se vacía a disco en cada fila: si el programa se cierra
+#  de golpe, lo grabado hasta ese momento queda guardado.
+# =====================================================================
+class Registro:
+    CAMPOS_REP = ["hora", "t_s", "serie", "etiqueta_real", "n_rep_serie", "brazo",
+                  "ang_min_deg", "max_balanceo_deg", "max_sep_codo_deg", "duracion_s",
+                  "desde_inicio", "bajo_completo", "veredicto", "motivo",
+                  "aviso_en_vivo", "corte_video", "fin"]
+    CAMPOS_FRAME = ["hora", "t_s", "frame_id", "serie", "etiqueta_real", "visible", "estado",
+                    "ang_codo_deg", "balanceo_deg", "sep_codo_deg", "latencia_proc_ms", "eventos"]
+    CAMPOS_CMD = ["hora", "t_s", "evento", "ida_vuelta_ms", "enviado"]
+
+    def __init__(self, carpeta):
+        os.makedirs(carpeta, exist_ok=True)
+        sello = datetime.now().strftime("%Y-%m-%d_%H-%M-%S")
+        self.t0 = time.time()
+        self.lock = threading.Lock()                   # El hilo del ESP32 también escribe
+        self.archivos, self.escritores = {}, {}
+        for nombre, campos in (("reps", self.CAMPOS_REP), ("frames", self.CAMPOS_FRAME),
+                               ("comandos", self.CAMPOS_CMD)):
+            ruta = os.path.join(carpeta, f"{nombre}_{sello}.csv")
+            f = open(ruta, "w", newline="", encoding="utf-8")
+            w = csv.DictWriter(f, fieldnames=campos)
+            w.writeheader()
+            self.archivos[nombre], self.escritores[nombre] = f, w
+        self.ruta_reps = self.archivos["reps"].name
+        print(f"[DATOS] Guardando en: {carpeta}")
+
+    def _fila(self, nombre, datos, ahora=None):
+        ahora = ahora or time.time()
+        datos["hora"] = datetime.fromtimestamp(ahora).strftime("%H:%M:%S.%f")[:-3]
+        datos["t_s"] = f"{ahora - self.t0:.3f}"
+        with self.lock:
+            self.escritores[nombre].writerow(datos)
+            self.archivos[nombre].flush()
+
+    def rep(self, **datos):
+        self._fila("reps", datos)
+
+    def frame(self, **datos):
+        self._fila("frames", datos)
+
+    def comando(self, **datos):
+        self._fila("comandos", datos)
+
+    def cerrar(self):
+        with self.lock:
+            for f in self.archivos.values():
+                f.close()
+
+
+def num(x, dec=1):
+    """Número con decimales fijos para el CSV (vacío si no hay dato)."""
+    return "" if x is None else f"{x:.{dec}f}"
+
+
+# =====================================================================
 #  COMUNICACIÓN CON EL ESP32 (órdenes de LEDs y buzzer)
 # =====================================================================
 class ESP32:
     """Envía órdenes en un hilo aparte. Reintenta si falla, para que ningún aviso se pierda."""
 
-    def __init__(self, ip):
+    def __init__(self, ip, registro=None):
         self.base = f"http://{ip}"
+        self.registro = registro                       # (v4) Guarda el tiempo de ida y vuelta
         self.cola = queue.Queue()
         self.sesion = requests.Session()               # Reutiliza la conexión (más rápido)
         threading.Thread(target=self._worker, daemon=True).start()
@@ -138,15 +226,21 @@ class ESP32:
     def _worker(self):
         while True:
             ev = self.cola.get()
+            t_cola = time.time()                       # (v4) Momento en que se pidió la orden
             for intento in range(3):                   # Hasta 3 intentos
                 try:
                     self.sesion.get(f"{self.base}/{ev}", timeout=3)
                     print(f"[ESP32] {ev} -> enviado")
+                    if self.registro:
+                        self.registro.comando(evento=ev, ida_vuelta_ms=num((time.time() - t_cola) * 1000, 0),
+                                              enviado="si")
                     break
                 except requests.RequestException:
                     time.sleep(0.3)
             else:                                      # Los 3 intentos fallaron
                 print(f"[ESP32] {ev} -> NO se pudo enviar (revisa WiFi/alimentacion)")
+                if self.registro:
+                    self.registro.comando(evento=ev, ida_vuelta_ms="", enviado="no")
 
     def ping(self):
         try:
@@ -165,6 +259,7 @@ class Camara:
     def __init__(self, url):
         self.url = url
         self.jpg, self.id = None, 0                    # Último JPEG recibido (sin decodificar) y su número
+        self.t_llegada = 0.0                           # (v4) Hora de llegada del último JPEG
         self.lock = threading.Lock()
         self.activa = True
         threading.Thread(target=self._loop, daemon=True).start()
@@ -188,6 +283,7 @@ class Camara:
                                 break
                             with self.lock:
                                 self.jpg, self.id = buf[ini:fin + 2], self.id + 1
+                                self.t_llegada = time.time()
                             buf = buf[fin + 2:]                    # Descarta lo ya usado
                         if len(buf) > 1_000_000:                   # Seguridad: datos basura
                             buf = b""
@@ -206,13 +302,13 @@ class Camara:
             print("      El ESP32 NO responde: revisa que sigas conectado a 'CurlMonitor' o si el ESP32 se reinicio.")
 
     def leer(self, ultimo_id):
-        """Devuelve (id, imagen) si hay una imagen nueva; si no, (id, None)."""
+        """Devuelve (id, imagen, hora de llegada) si hay una imagen nueva; si no, (id, None, None)."""
         with self.lock:
             if self.jpg is None or self.id == ultimo_id:
-                return ultimo_id, None
-            jpg, fid = self.jpg, self.id
+                return ultimo_id, None, None
+            jpg, fid, t_llegada = self.jpg, self.id, self.t_llegada
         img = cv2.imdecode(np.frombuffer(jpg, np.uint8), cv2.IMREAD_COLOR)  # Decodifica solo la que se usa
-        return fid, img
+        return fid, img, t_llegada
 
     def cerrar(self):
         self.activa = False
@@ -226,12 +322,18 @@ class Camara:
 #  empezaste a subir de nuevo sin haber bajado (media repetición).
 # =====================================================================
 class MonitorCurl:
-    def __init__(self, objetivo, brazo):
+    def __init__(self, objetivo, brazo, etiqueta="correcta", registro=None):
         self.objetivo = objetivo
         self.brazo_cfg = brazo
+        self.etiqueta = etiqueta                       # (v4) Lo que el participante VA a hacer
+        self.registro = registro
+        self.serie = 0
+        self.t_ultimo_frame = None
         self.reiniciar()
 
     def reiniciar(self):
+        self.serie += 1                                # (v4) Cada reinicio abre una serie nueva
+        self.n_rep_serie = 0                           # Repeticiones registradas en la serie
         self.reps = 0
         self.malas = 0
         self.terminado = False
@@ -248,6 +350,7 @@ class MonitorCurl:
         self.t_perdido = None
         self.giro = 1
         self.fallo = False
+        self.motivo_vivo = ""                          # (v4) Motivo del aviso en vivo, para el CSV
 
     def mensaje(self, texto, color, duracion=TIEMPO_MENSAJE):
         self.msg, self.msg_color, self.msg_hasta = texto, color, time.time() + duracion
@@ -273,6 +376,8 @@ class MonitorCurl:
         self.max_dev_torso = 0.0
         self.max_dev_brazo = 0.0
         self.fallo = False
+        self.motivo_vivo = ""
+        self.corte_video = False                       # (v4) ¿Hubo un corte de video durante la rep?
         self.desde_abajo = desde_abajo                 # ¿Empezó desde INICIO?
         if self.torso_base is None:                    # Si nunca estuvo abajo, usa la postura actual
             self.torso_base, self.brazo_base = self.torso_s, self.brazo_s
@@ -282,14 +387,35 @@ class MonitorCurl:
         if self.fallo:
             return []
         self.fallo = True
+        self.motivo_vivo = motivo
         self.malas += 1
         self.mensaje("INCORRECTA: " + motivo, ROJO)
         return ["error"]                               # LED rojo + pitidos
+
+    def _registrar(self, duracion, bajo_completo, errores, fin):
+        """(v4) Escribe una fila en reps_*.csv. 'fin' dice cómo terminó la repetición."""
+        self.n_rep_serie += 1
+        if self.registro is None:
+            return
+        motivos = ([self.motivo_vivo] if self.motivo_vivo else []) + list(errores)
+        self.registro.rep(serie=self.serie, etiqueta_real=self.etiqueta, n_rep_serie=self.n_rep_serie,
+                          brazo=self.lado, ang_min_deg=num(self.min_ang), max_balanceo_deg=num(self.max_dev_torso),
+                          max_sep_codo_deg=num(self.max_dev_brazo), duracion_s=num(duracion, 2),
+                          desde_inicio="si" if self.desde_abajo else "no",
+                          bajo_completo="si" if bajo_completo else "no",
+                          veredicto="incorrecta" if (self.fallo or errores) else "correcta",
+                          motivo="; ".join(motivos), aviso_en_vivo="si" if self.fallo else "no",
+                          corte_video="si" if self.corte_video else "no", fin=fin)
 
     def procesar(self, landmarks, w, h):
         """Analiza un cuadro. Devuelve (datos_para_dibujar, órdenes_para_el_ESP32)."""
         eventos = []
         ahora = time.time()
+        # (v4) Un hueco largo entre imágenes durante una rep = corte de video (criterio de exclusión)
+        if (self.estado == "EN_REP" and self.t_ultimo_frame is not None
+                and ahora - self.t_ultimo_frame > TIEMPO_SIN_VIDEO):
+            self.corte_video = True
+        self.t_ultimo_frame = ahora
         if self.terminado:
             return None, eventos
 
@@ -304,6 +430,7 @@ class MonitorCurl:
                 self.t_perdido = self.t_perdido or ahora
                 if ahora - self.t_perdido > TIEMPO_PERDIDO:
                     eventos += self._marcar_fallo("brazo fuera de camara")  # También avisa
+                    self._registrar(ahora - self.t_ini, False, [], fin="brazo_perdido")
                     self._reset_tracking()
             return None, eventos
         self.t_perdido = None
@@ -321,6 +448,7 @@ class MonitorCurl:
             self.giro = 1 if cruz > 0 else -1
 
         dev_torso = 0.0
+        dev_brazo = 0.0
 
         # ---------- Máquina de estados ----------
         if self.estado == "ABAJO":
@@ -341,7 +469,7 @@ class MonitorCurl:
             if dev_torso > UMBRAL_TORSO:
                 eventos += self._marcar_fallo("te estas balanceando")
             elif dev_brazo > UMBRAL_CODO:
-                eventos += self._marcar_fallo("codo pegado al cuerpo")
+                eventos += self._marcar_fallo("pega el codo al cuerpo")   # v3 decía "codo pegado al cuerpo"
 
             # Detecta el cambio de dirección (subir -> bajar)
             if self.fase == "sube" and ang > self.min_ang + REBOTE:
@@ -358,6 +486,7 @@ class MonitorCurl:
                 self._iniciar_rep(ahora, ang, desde_abajo=False)   # La siguiente empezó a medias
             elif ahora - self.t_ini > MAX_DURACION_REP:            # Demasiado lenta / se quedó a medias
                 eventos += self._marcar_fallo("baja hasta la linea de INICIO")
+                self._registrar(ahora - self.t_ini, False, [], fin="tiempo_maximo")
                 self.estado, self.listo = "ABAJO", False
 
         largo = self.largo_s
@@ -371,6 +500,7 @@ class MonitorCurl:
                      for a in range(ANG_ABAJO, ANG_ARRIBA - 1, -6)],
             "en_rep": self.estado == "EN_REP",
             "dev_torso": dev_torso,
+            "dev_brazo": dev_brazo,
             "balanceo": dev_torso > UMBRAL_TORSO,
         }
         return info, eventos
@@ -390,6 +520,7 @@ class MonitorCurl:
         print(f"Rep: arriba={self.min_ang:.0f} deg  codo={self.max_dev_brazo:.0f}  "
               f"torso={self.max_dev_torso:.0f}  t={duracion:.1f}s  "
               f"-> {'YA AVISADA (mal)' if self.fallo else (errores or 'OK')}")
+        self._registrar(duracion, bajo_completo, errores, fin="completa" if bajo_completo else "media_rep")
 
         if self.fallo:                                 # Ya sonó el error en vivo
             return []
@@ -407,20 +538,41 @@ class MonitorCurl:
         return ["ok"]
 
 
+
 # =====================================================================
 #  BOTONES EN PANTALLA
+#  (v4) Todo el dibujo se escala con ESCALA_PANTALLA y LETRA.
 # =====================================================================
-ALTO_FILA, MARGEN = 44, 6
-ALTO_BARRA = 2 * ALTO_FILA + 3 * MARGEN        # Alto de la barra de botones bajo el video
+S = ESCALA_PANTALLA
+ALTO_FILA, MARGEN = 34 * S, 5 * S
+FILAS_BOTONES = 3
+ALTO_BARRA = FILAS_BOTONES * ALTO_FILA + (FILAS_BOTONES + 1) * MARGEN   # Alto de la barra bajo el video
+
+
+def tam_texto(texto, escala, grosor=1):
+    """Tamaño (ancho, alto) del texto ya escalado."""
+    (tw, th), _ = cv2.getTextSize(texto, FONT, escala * S * LETRA, max(1, round(grosor * S)))
+    return tw, th
+
+
+def poner(img, texto, org, escala, color, grosor=1, ancho_max=None):
+    """putText escalado; si se da ancho_max, achica la letra hasta que quepa."""
+    if ancho_max:
+        while tam_texto(texto, escala, grosor)[0] > ancho_max and escala > 0.25:
+            escala -= 0.05
+    cv2.putText(img, texto, (int(org[0]), int(org[1])), FONT, escala * S * LETRA, color,
+                max(1, round(grosor * S)), cv2.LINE_AA)
+    return escala
 
 
 def calcular_botones(w, h, monitor, rotar_180, espejo):
     """Devuelve la lista de botones: (acción, texto, (x1, y1, x2, y2))."""
     filas = [
-        [("reiniciar", "Reiniciar"), ("menos", "Reps -"), ("mas", "Reps +"), ("salir", "Salir")],
+        [("reiniciar", "Nueva serie"), ("menos", "Reps -"), ("mas", "Reps +"), ("salir", "Salir")],
         [("brazo", f"Brazo: {monitor.brazo_cfg.upper()}"),
          ("girar", f"Girar 180: {'SI' if rotar_180 else 'NO'}"),
          ("espejo", f"Espejo: {'SI' if espejo else 'NO'}")],
+        [("etiqueta", f"Etiqueta (tecla E): {NOMBRE_ETIQUETA[monitor.etiqueta]}")],
     ]
     botones = []
     for i, fila in enumerate(filas):
@@ -435,16 +587,15 @@ def calcular_botones(w, h, monitor, rotar_180, espejo):
 def dibujar_botones(lienzo, botones, presionado, t_presion):
     for accion, texto, (x1, y1, x2, y2) in botones:
         activo = accion == presionado and time.time() - t_presion < 0.2   # Resalta al hacer clic
-        fondo = (110, 110, 110) if activo else ((40, 40, 120) if accion == "salir" else (60, 60, 60))
+        fondo = (110, 110, 110) if activo else ((40, 40, 120) if accion == "salir" else
+                                                 ((90, 60, 20) if accion == "etiqueta" else (60, 60, 60)))
         cv2.rectangle(lienzo, (x1, y1), (x2, y2), fondo, -1)
         cv2.rectangle(lienzo, (x1, y1), (x2, y2), BLANCO, 1)
-        escala = 0.5
-        (tw, th), _ = cv2.getTextSize(texto, FONT, escala, 1)
-        while tw > (x2 - x1 - 8) and escala > 0.3:     # Achica el texto si no cabe
+        escala = 0.55
+        while tam_texto(texto, escala)[0] > (x2 - x1 - 8 * S) and escala > 0.3:   # Achica si no cabe
             escala -= 0.05
-            (tw, th), _ = cv2.getTextSize(texto, FONT, escala, 1)
-        cv2.putText(lienzo, texto, (x1 + (x2 - x1 - tw) // 2, y1 + (y2 - y1 + th) // 2),
-                    FONT, escala, BLANCO, 1, cv2.LINE_AA)
+        tw, th = tam_texto(texto, escala)
+        poner(lienzo, texto, (x1 + (x2 - x1 - tw) // 2, y1 + (y2 - y1 + th) // 2), escala, BLANCO)
 
 
 # =====================================================================
@@ -459,10 +610,11 @@ def linea_punteada(img, p1, p2, color, grosor=2, trazo=10, espacio=7):
     dist = np.linalg.norm(p2 - p1)
     if dist < 1:
         return
+    trazo, espacio = trazo * S, espacio * S
     for d in np.arange(0, dist, trazo + espacio):
         a = p1 + (p2 - p1) * (d / dist)
         b = p1 + (p2 - p1) * (min(d + trazo, dist) / dist)
-        cv2.line(img, a_int(a), a_int(b), color, grosor)
+        cv2.line(img, a_int(a), a_int(b), color, grosor * S)
 
 
 def dibujar(frame, m, info, fps):
@@ -472,74 +624,101 @@ def dibujar(frame, m, info, fps):
         hombro, codo, muneca, cadera = info["puntos"]
         # Guías punteadas
         for p in info["arco"]:
-            cv2.circle(frame, a_int(p), 3, AMARILLO, -1)
+            cv2.circle(frame, a_int(p), 3 * S, AMARILLO, -1)
         linea_punteada(frame, codo, info["guia_inicio"], BLANCO)
         linea_punteada(frame, codo, info["guia_meta"], VERDE)
-        cv2.putText(frame, "INICIO", a_int(info["guia_inicio"] + [8, 5]), FONT, 0.5, BLANCO, 2)
-        cv2.putText(frame, "META", a_int(info["guia_meta"] + [8, -5]), FONT, 0.5, VERDE, 2)
+        poner(frame, "INICIO", info["guia_inicio"] + [8 * S, 5 * S], 0.5, BLANCO, 2)
+        poner(frame, "META", info["guia_meta"] + [8 * S, -5 * S], 0.5, VERDE, 2)
         y_meta = int(info["guia_meta"][1])
-        linea_punteada(frame, (0, y_meta), (w - 50, y_meta), VERDE, grosor=1, trazo=14, espacio=10)
+        linea_punteada(frame, (0, y_meta), (w - 50 * S, y_meta), VERDE, grosor=1, trazo=14, espacio=10)
 
         # Brazo
         color_brazo = ROJO if info["balanceo"] else NARANJA
-        cv2.line(frame, a_int(hombro), a_int(cadera), GRIS, 2)
-        cv2.line(frame, a_int(hombro), a_int(codo), color_brazo, 3)
-        cv2.line(frame, a_int(codo), a_int(muneca), color_brazo, 3)
+        cv2.line(frame, a_int(hombro), a_int(cadera), GRIS, 2 * S)
+        cv2.line(frame, a_int(hombro), a_int(codo), color_brazo, 3 * S)
+        cv2.line(frame, a_int(codo), a_int(muneca), color_brazo, 3 * S)
         for p in (hombro, codo, muneca):
-            cv2.circle(frame, a_int(p), 7, color_brazo, -1)
-            cv2.circle(frame, a_int(p), 9, BLANCO, 2)
-        cv2.putText(frame, f"{int(info['ang'])} deg", a_int(codo + [14, 5]), FONT, 0.6, BLANCO, 2)
+            cv2.circle(frame, a_int(p), 7 * S, color_brazo, -1)
+            cv2.circle(frame, a_int(p), 9 * S, BLANCO, 2 * S)
+        poner(frame, f"{int(info['ang'])} deg", codo + [14 * S, 5 * S], 0.6, BLANCO, 2)
 
         # Barra de progreso
         prog = info["progreso"]
-        x1, y1, x2, y2 = w - 40, 50, w - 15, h - 70
-        cv2.rectangle(frame, (x1, y1), (x2, y2), BLANCO, 2)
+        x1, y1, x2, y2 = w - 40 * S, 50 * S, w - 15 * S, h - 70 * S
+        cv2.rectangle(frame, (x1, y1), (x2, y2), BLANCO, 2 * S)
         if prog > 0.01:
             y_fill = int(y2 - (y2 - y1) * prog)
-            cv2.rectangle(frame, (x1 + 3, y_fill), (x2 - 3, y2 - 3), VERDE if prog >= 1 else (0, 90, 255), -1)
-        cv2.putText(frame, f"{int(prog * 100)}%", (x1 - 12, y1 - 10), FONT, 0.5, BLANCO, 1)
+            cv2.rectangle(frame, (x1 + 3 * S, y_fill), (x2 - 3 * S, y2 - 3 * S),
+                          VERDE if prog >= 1 else (0, 90, 255), -1)
+        poner(frame, f"{int(prog * 100)}%", (x1 - 12 * S, y1 - 10 * S), 0.5, BLANCO, 1)
 
         # Aviso grande de balanceo
         if info["balanceo"]:
             texto = "BALANCEO!"
-            (tw, th), _ = cv2.getTextSize(texto, FONT, 1.2, 3)
+            tw, th = tam_texto(texto, 1.2, 3)
             x = (w - tw) // 2
-            cv2.rectangle(frame, (x - 12, 105), (x + tw + 12, 115 + th + 10), ROJO, -1)
-            cv2.putText(frame, texto, (x, 115 + th), FONT, 1.2, BLANCO, 3)
+            cv2.rectangle(frame, (x - 12 * S, 105 * S), (x + tw + 12 * S, 115 * S + th + 10 * S), ROJO, -1)
+            poner(frame, texto, (x, 115 * S + th), 1.2, BLANCO, 3)
 
     # Panel superior izquierdo
     panel = frame.copy()
-    cv2.rectangle(panel, (0, 0), (250, 108), (0, 0, 0), -1)
+    cv2.rectangle(panel, (0, 0), (int(250 * S * LETRA), int(108 * S * LETRA)), (0, 0, 0), -1)
     cv2.addWeighted(panel, 0.55, frame, 0.45, 0, frame)
-    cv2.putText(frame, f"REPS {m.reps}/{m.objetivo}", (10, 32), FONT, 0.9, BLANCO, 2)
-    cv2.putText(frame, f"Malas: {m.malas}", (10, 58), FONT, 0.6, ROJO, 2)
+    L = S * LETRA
+    poner(frame, f"REPS {m.reps}/{m.objetivo}", (10 * S, 32 * L), 0.9, BLANCO, 2)
+    poner(frame, f"Malas: {m.malas}", (10 * S, 58 * L), 0.6, ROJO, 2)
     nombre = "DERECHO" if m.lado == "der" else "IZQUIERDO"
-    cv2.putText(frame, f"Brazo {nombre}   FPS {fps:.0f}", (10, 80), FONT, 0.5, BLANCO, 1)
+    poner(frame, f"Brazo {nombre}   FPS {fps:.0f}", (10 * S, 80 * L), 0.5, BLANCO, 1)
     if info and info["en_rep"]:
         color = ROJO if info["balanceo"] else VERDE
-        cv2.putText(frame, f"Balanceo: {info['dev_torso']:.0f}/{UMBRAL_TORSO} deg", (10, 100), FONT, 0.5, color, 1)
+        poner(frame, f"Balanceo: {info['dev_torso']:.0f}/{UMBRAL_TORSO} deg", (10 * S, 100 * L), 0.5, color, 1)
     else:
-        cv2.putText(frame, "Balanceo: --", (10, 100), FONT, 0.5, GRIS, 1)
+        poner(frame, "Balanceo: --", (10 * S, 100 * L), 0.5, GRIS, 1)
+
+    # (v4) Serie y etiqueta real, arriba a la derecha (para que se vean en el video del celular)
+    texto = f"SERIE {m.serie}: {NOMBRE_ETIQUETA[m.etiqueta]}"
+    tw, th = tam_texto(texto, 0.6, 2)
+    x2 = w - 50 * S
+    cv2.rectangle(frame, (x2 - tw - 16 * S, 6 * S), (x2, 6 * S + th + 14 * S), (90, 60, 20), -1)
+    poner(frame, texto, (x2 - tw - 8 * S, 6 * S + th + 7 * S), 0.6, BLANCO, 2)
 
     # Destello del borde (verde = bien, rojo = mal)
     if m.flash_color and time.time() < m.flash_hasta:
-        cv2.rectangle(frame, (0, 0), (w - 1, h - 1), m.flash_color, 12)
+        cv2.rectangle(frame, (0, 0), (w - 1, h - 1), m.flash_color, 12 * S)
 
-    # Mensaje inferior
+    # Mensaje inferior (se achica si no cabe en el ancho)
     if time.time() < m.msg_hasta:
-        (tw, th), _ = cv2.getTextSize(m.msg, FONT, 0.6, 2)
-        x = max(5, (w - tw) // 2)
-        cv2.rectangle(frame, (x - 8, h - 40), (x + tw + 8, h - 40 + th + 16), (0, 0, 0), -1)
-        cv2.putText(frame, m.msg, (x, h - 40 + th + 6), FONT, 0.6, m.msg_color, 2)
+        escala = 0.6
+        while tam_texto(m.msg, escala, 2)[0] > w - 30 * S and escala > 0.3:
+            escala -= 0.05
+        tw, th = tam_texto(m.msg, escala, 2)
+        x = max(5 * S, (w - tw) // 2)
+        y = h - 40 * S
+        cv2.rectangle(frame, (x - 8 * S, y), (x + tw + 8 * S, y + th + 16 * S), (0, 0, 0), -1)
+        poner(frame, m.msg, (x, y + th + 6 * S), escala, m.msg_color, 2)
 
 
 def aviso_central(img, texto, color):
     """Escribe un aviso grande en el centro de la imagen."""
     h, w = img.shape[:2]
-    (tw, th), _ = cv2.getTextSize(texto, FONT, 0.8, 2)
+    escala = 0.8
+    while tam_texto(texto, escala, 2)[0] > w - 40 * S and escala > 0.3:
+        escala -= 0.05
+    tw, th = tam_texto(texto, escala, 2)
     x, y = (w - tw) // 2, (h + th) // 2
-    cv2.rectangle(img, (x - 10, y - th - 12), (x + tw + 10, y + 12), (0, 0, 0), -1)
-    cv2.putText(img, texto, (x, y), FONT, 0.8, color, 2)
+    cv2.rectangle(img, (x - 10 * S, y - th - 12 * S), (x + tw + 10 * S, y + 12 * S), (0, 0, 0), -1)
+    poner(img, texto, (x, y), escala, color, 2)
+
+
+def pedir_etiqueta():
+    """(v4) Pregunta en la consola qué va a hacer el participante en la primera serie."""
+    print("\n¿Qué tipo de repeticiones vas a hacer en esta serie?")
+    for i, e in enumerate(ETIQUETAS, 1):
+        print(f"  {i}) {NOMBRE_ETIQUETA[e]}")
+    while True:
+        r = input("Número (1-5): ").strip()
+        if r.isdigit() and 1 <= int(r) <= len(ETIQUETAS):
+            return ETIQUETAS[int(r) - 1]
 
 
 # =====================================================================
@@ -552,6 +731,10 @@ def main():
     ap.add_argument("--ip", default="192.168.4.1", help="IP del ESP32-CAM (por defecto 192.168.4.1)")
     ap.add_argument("--reps", type=int, help="repeticiones objetivo")
     ap.add_argument("--brazo", choices=["auto", "izq", "der"], default="auto")
+    ap.add_argument("--etiqueta", choices=ETIQUETAS,
+                    help="(v4) qué va a hacer el participante en la primera serie")
+    ap.add_argument("--datos", default=CARPETA_DATOS, help="(v4) carpeta donde se guardan los CSV")
+    ap.add_argument("--sin-datos", action="store_true", help="(v4) no guardar CSV (uso normal, sin validación)")
     args = ap.parse_args()
 
     objetivo = args.reps
@@ -560,8 +743,10 @@ def main():
             objetivo = int(input("¿Cuántas repeticiones vas a hacer? "))
         except ValueError:
             pass
+    etiqueta = args.etiqueta or pedir_etiqueta()
 
-    esp = ESP32(args.ip)
+    registro = None if args.sin_datos else Registro(args.datos)
+    esp = ESP32(args.ip, registro)
     while not esp.ping():                              # Espera hasta que el ESP32 responda
         print("No encuentro el ESP32-CAM. Revisa que:")
         print("  1) El ESP32-CAM este encendido (los LEDs parpadean al conectarlo).")
@@ -570,7 +755,7 @@ def main():
         time.sleep(3)
     print("ESP32 conectado.")
     cam = Camara(f"http://{args.ip}:81/stream")
-    monitor = MonitorCurl(objetivo, args.brazo)
+    monitor = MonitorCurl(objetivo, args.brazo, etiqueta, registro)
     esp.enviar("start")
 
     estado = {"rotar": ROTAR_180, "espejo": CORREGIR_ESPEJO, "salir": False,
@@ -588,6 +773,12 @@ def main():
         elif accion == "reiniciar":
             monitor.reiniciar()
             esp.enviar("start")
+            print(f"[SERIE {monitor.serie}] {NOMBRE_ETIQUETA[monitor.etiqueta]}")
+        elif accion == "etiqueta":                     # (v4) Cambiar la etiqueta abre una serie nueva
+            monitor.etiqueta = ETIQUETAS[(ETIQUETAS.index(monitor.etiqueta) + 1) % len(ETIQUETAS)]
+            monitor.reiniciar()
+            esp.enviar("start")
+            print(f"[SERIE {monitor.serie}] {NOMBRE_ETIQUETA[monitor.etiqueta]}")
         elif accion == "mas":
             monitor.objetivo += 1
             if monitor.terminado:                      # Permite seguir después de terminar
@@ -610,6 +801,7 @@ def main():
 
     cv2.namedWindow(VENTANA, cv2.WINDOW_AUTOSIZE)
     cv2.setMouseCallback(VENTANA, al_hacer_clic)
+    print(f"[SERIE {monitor.serie}] {NOMBRE_ETIQUETA[monitor.etiqueta]}")
 
     ultimo_id, ultimo_video = 0, None
     t_ultimo, t_prev, fps = time.time(), time.time(), 0.0
@@ -618,7 +810,7 @@ def main():
                                 min_detection_confidence=0.5,
                                 min_tracking_confidence=0.5) as pose:
         while not estado["salir"]:
-            fid, frame = cam.leer(ultimo_id)
+            fid, frame, t_llegada = cam.leer(ultimo_id)
             if frame is not None:                      # Hay imagen nueva: analizar
                 ultimo_id = fid
                 ahora = time.time()
@@ -626,17 +818,29 @@ def main():
                 t_prev = t_ultimo = ahora
 
                 frame = corregir_imagen(frame, estado["rotar"], estado["espejo"])
+                res = pose.process(cv2.cvtColor(frame, cv2.COLOR_BGR2RGB))   # Pose sobre la imagen original
+                if ESCALA_PANTALLA != 1:               # (v4) Se agranda SOLO para mostrarla; los puntos de
+                    frame = cv2.resize(frame, None, fx=ESCALA_PANTALLA, fy=ESCALA_PANTALLA,   # MediaPipe son
+                                       interpolation=cv2.INTER_LINEAR)                      # relativos (0-1)
                 h, w = frame.shape[:2]
-                res = pose.process(cv2.cvtColor(frame, cv2.COLOR_BGR2RGB))
                 info, eventos = monitor.procesar(res.pose_landmarks, w, h)
                 for ev in eventos:
                     esp.enviar(ev)
+                if registro:                           # (v4) Una fila por imagen
+                    registro.frame(frame_id=fid, serie=monitor.serie, etiqueta_real=monitor.etiqueta,
+                                   visible="si" if info else "no",
+                                   estado="TERMINADO" if monitor.terminado else monitor.estado,
+                                   ang_codo_deg=num(info["ang"]) if info else "",
+                                   balanceo_deg=num(info["dev_torso"]) if info else "",
+                                   sep_codo_deg=num(info["dev_brazo"]) if info else "",
+                                   latencia_proc_ms=num((time.time() - t_llegada) * 1000, 0),
+                                   eventos="+".join(eventos))
                 dibujar(frame, monitor, info, fps)
                 ultimo_video = frame
 
             # Arma la pantalla: video arriba + barra de botones abajo
             if ultimo_video is None:
-                video = np.zeros((480, 640, 3), np.uint8)
+                video = np.zeros((320 * S, 480 * S, 3), np.uint8)
                 aviso_central(video, "Esperando video del ESP32-CAM...", BLANCO)
             else:
                 video = ultimo_video.copy()
@@ -660,7 +864,7 @@ def main():
 
             k = cv2.waitKey(10) & 0xFF                 # Las teclas siguen funcionando como respaldo
             atajos = {ord("q"): "salir", ord("r"): "reiniciar", ord("+"): "mas", ord("-"): "menos",
-                      ord("b"): "brazo", ord("v"): "girar", ord("h"): "espejo"}
+                      ord("b"): "brazo", ord("v"): "girar", ord("h"): "espejo", ord("e"): "etiqueta"}
             if k in atajos:
                 ejecutar(atajos[k])
             if cv2.getWindowProperty(VENTANA, cv2.WND_PROP_VISIBLE) < 1:   # Se cerró con la X
@@ -668,6 +872,9 @@ def main():
 
     cam.cerrar()
     cv2.destroyAllWindows()
+    if registro:
+        registro.cerrar()
+        print(f"[DATOS] Repeticiones guardadas en: {registro.ruta_reps}")
 
 
 if __name__ == "__main__":
