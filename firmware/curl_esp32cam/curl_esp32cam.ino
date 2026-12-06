@@ -14,6 +14,9 @@
  *        http://<IP>/ping   -> solo responde "OK" (para comprobar conexión)
  *   4. En http://<IP>/ hay una página para ver la cámara y encuadrarte.
  *
+ *  Los LEDs y el buzzer se manejan SIN delay(): cada patrón es una lista
+ *  de pasos que loop() avanza con millis() (firmware no bloqueante).
+ *
  *  Configuración en Arduino IDE:
  *   Placa: "AI Thinker ESP32-CAM" | PSRAM: Enabled | Partition: "Huge APP"
  *   Core de ESP32 versión 3.x (Herramientas > Placa > Gestor de placas)
@@ -98,70 +101,111 @@ uint32_t fotosAntes = 0;                  // Para calcular las fotos por segundo
 unsigned long tEstado = 0;                // Última vez que se imprimió el estado
 
 // =====================================================================
-//  FUNCIONES DE SONIDO Y LEDS
+//  FUNCIONES DE SONIDO Y LEDS (NO BLOQUEANTES)
 // =====================================================================
+// Cada patrón es una lista de PASOS: estado de los dos LEDs, tono del
+// buzzer y cuánto dura ese paso. loop() avanza de paso en paso mirando
+// millis(), sin delay(): el loop nunca se queda detenido esperando a
+// que termine un sonido.
 
-// Hace sonar el buzzer durante "ms" milisegundos.
-// "freq" es la frecuencia en Hz (solo se usa con buzzer pasivo).
-void tono(int freq, int ms) {
-#if BUZZER_PASIVO                       // Si el buzzer es pasivo...
-  ledcWriteTone(PIN_BUZZER, freq);      //   genera una onda de "freq" Hz en el pin
-  delay(ms);                            //   espera el tiempo indicado
-  ledcWriteTone(PIN_BUZZER, 0);         //   frecuencia 0 = silencio
-#else                                   // Si el buzzer es activo...
-  (void)freq;                           //   ignora la frecuencia (evita un aviso del compilador)
-  digitalWrite(PIN_BUZZER, HIGH);       //   da voltaje: el buzzer suena
-  delay(ms);                            //   espera el tiempo indicado
-  digitalWrite(PIN_BUZZER, LOW);        //   quita voltaje: silencio
+struct Paso {
+  uint8_t  verde;   // 1 = LED verde encendido durante el paso
+  uint8_t  rojo;    // 1 = LED rojo encendido durante el paso
+  uint16_t freq;    // Hz del buzzer (0 = silencio; con buzzer activo cualquier valor > 0 = suena)
+  uint16_t ms;      // Duración del paso en milisegundos
+};
+
+// Repetición CORRECTA: LED verde + un bip corto y agudo (800 ms en total)
+const Paso PASOS_OK[] = {
+  {1, 0, 2200, 150},   // Verde + bip de 150 ms
+  {1, 0,    0, 650},   // Verde encendido un poco más, en silencio
+};
+
+// Repetición INCORRECTA: LED rojo + tres pitidos graves (1260 ms en total)
+const Paso PASOS_ERROR[] = {
+  {0, 1, 350, 220}, {0, 1, 0, 100},   // Pitido 1 + pausa
+  {0, 1, 350, 220}, {0, 1, 0, 100},   // Pitido 2 + pausa
+  {0, 1, 350, 220}, {0, 1, 0, 100},   // Pitido 3 + pausa
+  {0, 1,   0, 300},                   // Rojo encendido un poco más
+};
+
+// SERIE TERMINADA: tres notas ascendentes + LEDs alternando (2080 ms en total)
+const Paso PASOS_FIN[] = {
+  {0, 0, 1000, 180}, {0, 0, 0, 60},   // Nota 1 (grave) + pausa
+  {0, 0, 1500, 180}, {0, 0, 0, 60},   // Nota 2 (media) + pausa
+  {0, 0, 2200, 400},                  // Nota 3 (aguda y más larga)
+  {1, 0, 0, 200}, {0, 1, 0, 200},     // LEDs alternando, 200 ms por paso
+  {1, 0, 0, 200}, {0, 1, 0, 200},
+  {1, 0, 0, 200}, {0, 1, 0, 200},
+};
+
+// INICIO / LISTO: ambos LEDs parpadean dos veces con dos bips cortos (640 ms en total)
+const Paso PASOS_INICIO[] = {
+  {1, 1, 2600, 80}, {1, 1, 0, 120}, {0, 0, 0, 120},   // Parpadeo 1
+  {1, 1, 2600, 80}, {1, 1, 0, 120}, {0, 0, 0, 120},   // Parpadeo 2
+};
+
+#define N_PASOS(a) (sizeof(a) / sizeof((a)[0]))   // Cantidad de pasos de un patrón
+
+// ---------- Estado del patrón que está sonando ----------
+const Paso* patronActual = nullptr;   // Patrón en curso (nullptr = ninguno)
+uint8_t  nPasosActual = 0;            // Cuántos pasos tiene
+uint8_t  pasoActual = 0;              // En qué paso va
+unsigned long inicioPaso = 0;         // millis() en que empezó ese paso
+
+// Pone los LEDs y el buzzer como indica un paso.
+void aplicarPaso(const Paso& p) {
+  digitalWrite(PIN_LED_VERDE, p.verde ? HIGH : LOW);
+  digitalWrite(PIN_LED_ROJO,  p.rojo  ? HIGH : LOW);
+#if BUZZER_PASIVO                         // Pasivo: genera una onda de "freq" Hz (0 = silencio)
+  ledcWriteTone(PIN_BUZZER, p.freq);
+#else                                     // Activo: suena si freq > 0
+  digitalWrite(PIN_BUZZER, p.freq > 0 ? HIGH : LOW);
 #endif
 }
 
-// Repetición CORRECTA: LED verde + un bip corto y agudo
-void patronOK() {
-  digitalWrite(PIN_LED_ROJO, LOW);      // Asegura que el rojo esté apagado
-  digitalWrite(PIN_LED_VERDE, HIGH);    // Enciende el verde
-  tono(2200, 150);                      // Bip de 150 ms (2200 Hz si es pasivo)
-  delay(650);                           // Mantiene el verde encendido un poco más
-  digitalWrite(PIN_LED_VERDE, LOW);     // Apaga el verde
+// Apaga los dos LEDs y el buzzer.
+void apagarTodo() {
+  const Paso apagado = {0, 0, 0, 0};
+  aplicarPaso(apagado);
 }
 
-// Repetición INCORRECTA: LED rojo + tres pitidos graves
-void patronError() {
-  digitalWrite(PIN_LED_VERDE, LOW);     // Asegura que el verde esté apagado
-  digitalWrite(PIN_LED_ROJO, HIGH);     // Enciende el rojo
-  for (int i = 0; i < 3; i++) {         // Repite 3 veces:
-    tono(350, 220);                     //   pitido de 220 ms (350 Hz si es pasivo)
-    delay(100);                         //   pausa de 100 ms entre pitidos
-  }
-  delay(300);                           // Mantiene el rojo un poco más
-  digitalWrite(PIN_LED_ROJO, LOW);      // Apaga el rojo
+// Empieza un patrón: aplica su primer paso y anota la hora.
+void iniciarPatron(const Paso* pasos, uint8_t n) {
+  patronActual = pasos;
+  nPasosActual = n;
+  pasoActual = 0;
+  inicioPaso = millis();
+  aplicarPaso(patronActual[0]);
 }
 
-// SERIE TERMINADA: tres notas ascendentes + LEDs alternando
-void patronFin() {
-  tono(1000, 180); delay(60);           // Nota 1 (grave)
-  tono(1500, 180); delay(60);           // Nota 2 (media)
-  tono(2200, 400);                      // Nota 3 (aguda y más larga)
-  for (int i = 0; i < 6; i++) {         // 6 cambios de LED:
-    digitalWrite(PIN_LED_VERDE, i % 2 == 0);  //   verde encendido en pasos pares
-    digitalWrite(PIN_LED_ROJO,  i % 2 == 1);  //   rojo encendido en pasos impares
-    delay(200);                               //   200 ms por paso
+// Traduce una orden de la PC a su patrón.
+void iniciarEvento(uint8_t ev) {
+  switch (ev) {
+    case EV_OK:    iniciarPatron(PASOS_OK,     N_PASOS(PASOS_OK));     break;   // correcta
+    case EV_ERROR: iniciarPatron(PASOS_ERROR,  N_PASOS(PASOS_ERROR));  break;   // incorrecta
+    case EV_DONE:  iniciarPatron(PASOS_FIN,    N_PASOS(PASOS_FIN));    break;   // serie completa
+    case EV_START: iniciarPatron(PASOS_INICIO, N_PASOS(PASOS_INICIO)); break;   // inicio
   }
-  digitalWrite(PIN_LED_VERDE, LOW);     // Apaga ambos al terminar
-  digitalWrite(PIN_LED_ROJO, LOW);
 }
 
-// INICIO / LISTO: ambos LEDs parpadean dos veces con dos bips cortos
-void patronInicio() {
-  for (int i = 0; i < 2; i++) {         // Repite 2 veces:
-    digitalWrite(PIN_LED_VERDE, HIGH);  //   enciende verde
-    digitalWrite(PIN_LED_ROJO, HIGH);   //   enciende rojo
-    tono(2600, 80);                     //   bip muy corto
-    delay(120);                         //   espera
-    digitalWrite(PIN_LED_VERDE, LOW);   //   apaga verde
-    digitalWrite(PIN_LED_ROJO, LOW);    //   apaga rojo
-    delay(120);                         //   espera antes del siguiente parpadeo
+// Avanza el patrón en curso si ya pasó el tiempo del paso actual.
+// Devuelve true mientras el patrón siga sonando.
+bool actualizarPatron() {
+  if (patronActual == nullptr) return false;            // No hay nada sonando
+  unsigned long ahora = millis();
+  // "while" y no "if": si el loop se retrasó, se salta los pasos ya vencidos
+  while (ahora - inicioPaso >= patronActual[pasoActual].ms) {
+    inicioPaso += patronActual[pasoActual].ms;          // El siguiente paso empieza donde terminó este
+    pasoActual++;
+    if (pasoActual >= nPasosActual) {                   // Se acabaron los pasos
+      apagarTodo();
+      patronActual = nullptr;
+      return false;
+    }
+    aplicarPaso(patronActual[pasoActual]);
   }
+  return true;
 }
 
 // =====================================================================
@@ -344,7 +388,8 @@ void setup() {
 
   if (!iniciarCamara()) {                     // Intenta iniciar la cámara
     Serial.println("Error al iniciar la camara. Reiniciando...");
-    patronError();                            // Avisa con LED rojo y pitidos
+    iniciarEvento(EV_ERROR);                  // Avisa con LED rojo y pitidos...
+    while (actualizarPatron()) yield();       // ...y espera a que termine (solo aquí, en setup, antes de reiniciar)
     delay(2000);                              // Espera 2 s
     ESP.restart();                            // Reinicia el ESP32 para reintentar
   }
@@ -375,7 +420,7 @@ void setup() {
   Serial.println(":81/stream");
 
   iniciarServidores();                        // Arranca los servidores de órdenes y de video
-  patronInicio();                             // Parpadeo + bips: "estoy listo"
+  iniciarEvento(EV_START);                    // Parpadeo + bips: "estoy listo" (lo termina loop())
   Serial.println("Listo. Cada 3 s se mostrara una linea [ESTADO].");
   Serial.println("===========================================");
 }
@@ -394,13 +439,12 @@ void loop() {
                   WiFi.softAPgetStationNum(), ESP.getFreeHeap(), ESP.getFreePsram());
   }
 
-  uint8_t ev;                                                  // Aquí se guardará la orden recibida
-  if (xQueueReceive(colaEventos, &ev, pdMS_TO_TICKS(500)) == pdTRUE) {  // Espera hasta 500 ms por una orden
-    switch (ev) {                                              // Según la orden...
-      case EV_OK:    patronOK();     break;                    //   correcta
-      case EV_ERROR: patronError();  break;                    //   incorrecta
-      case EV_DONE:  patronFin();    break;                    //   serie completa
-      case EV_START: patronInicio(); break;                    //   inicio
+  // ---------- LEDs y buzzer: avanza el patrón en curso, sin bloquear ----------
+  if (!actualizarPatron()) {                                   // Si no hay patrón sonando...
+    uint8_t ev;                                                // ...toma la siguiente orden de la cola, si hay
+    if (xQueueReceive(colaEventos, &ev, 0) == pdTRUE) {        // Timeout 0: no espera
+      iniciarEvento(ev);                                       // Las órdenes se ejecutan una tras otra; ninguna se pierde
     }
   }
+  vTaskDelay(1);   // Cede 1 tick al sistema (WiFi, tareas de FreeRTOS); no es una espera de patrón
 }

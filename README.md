@@ -49,6 +49,8 @@ A repetition is **correct only if every criterion is met**. Half repetitions are
 | Incorrect repetition (`/error`) | red | 3 low beeps |
 | Set complete (`/done`) | alternating | 3-note melody |
 
+The feedback is **non-blocking**: each pattern is a table of steps (LED state, buzzer tone, duration) that `loop()` advances with `millis()`, so the main loop never waits inside a `delay()`. Commands arriving while a pattern plays wait in the FreeRTOS queue (8 events) and play in order; none is lost. The timing of every pattern is the same as in the original blocking version (start 640 ms, correct 800 ms, incorrect 1260 ms, set complete 2080 ms).
+
 ## Hardware
 
 | Part | Role |
@@ -103,18 +105,28 @@ Each session writes three CSV files to `pc/datos_validacion/` (never overwritten
 
 The display is shown at twice the stream size with larger text (`ESCALA_PANTALLA`, `LETRA`). Pose estimation still runs on the original 480×320 image, and **the classification rules and thresholds are unchanged from v3**.
 
+### Analysis of the validation data
+```bash
+python pc/analizar_validacion.py --datos pc/datos_validacion
+```
+Reads every `reps_*`, `frames_*` and `comandos_*` file in the folder and writes to `<datos>/resultados/`: the confusion matrix and metrics (positive class = incorrect repetition; sensitivity, specificity, accuracy, F1), results by label, sensitivity per error type, frame rate per set, processing latency and command round-trip time (median and range), and a figure of elbow angle versus time for one set of each label. Repetitions with a video gap (`corte_video = si`) are excluded and reported; the metrics are repeated with them counted as errors.
+
+What the participant **actually** did comes from the phone video, not from the CSV. On the first run the script creates `revision_series.csv` (one row per set: repetitions performed, default 7, and CSV repetition numbers that were extra detections). Fill it in from the video and run the script again. A repetition performed but not detected counts against the system; an extra detection is reported as a false alarm, outside the matrix.
+
 Frame the camera so that **shoulder, elbow, wrist and hip** of the working arm are visible (`http://192.168.4.1/` shows a framing page).
 
 ## Known limitations
 - 2-D analysis from a single camera: the measured angle depends on the camera position.
 - About 10 frames per second on the ESP32-CAM stream.
 - Fixed thresholds, not tuned per person.
+- Firmware v1 played the feedback patterns with blocking `delay()` calls (up to 650 ms); the current firmware is non-blocking (same patterns and timing).
 - v3 did not save data and showed *"codo pegado al cuerpo"* when the elbow moved away from the trunk; v4 saves the CSV files above and shows *"pega el codo al cuerpo"* ("keep the elbow close to the body").
 
 ## Repository layout
 ```
 firmware/curl_esp32cam/curl_esp32cam.ino   ESP32-CAM firmware (Arduino, ESP32 core 3.x)
 pc/monitor_curl.py                         Pose monitor (Python, OpenCV, MediaPipe); v4 adds CSV logging
+pc/analizar_validacion.py                  Analysis of the validation CSV files (matrix, metrics, timing, figure)
 pc/requirements.txt                        Python dependencies
 docs/                                      Figures: architecture, wiring, elbow-angle thresholds, dumbbell
 LICENSE                                    MIT License
@@ -126,4 +138,4 @@ LICENSE                                    MIT License
 - Espressif Systems. *Arduino core for the ESP32*. https://github.com/espressif/arduino-esp32
 
 ## License
-Released under the [MIT License](LICENSE). The firmware and the pose monitor are the work of **Luis Tobar** (Bioelectronics Laboratory, Yachay Tech) and are published with his authorisation; please keep this attribution if you reuse them. Version 4 of the monitor (CSV logging and large display) was added by Cristian Chuquin.
+Released under the [MIT License](LICENSE). The firmware and the pose monitor are the work of **Luis Tobar** (Bioelectronics Laboratory, Yachay Tech) and are published with his authorisation; please keep this attribution if you reuse them. Version 4 of the monitor (CSV logging and large display), the non-blocking feedback in the firmware and the analysis script were added by Cristian Chuquin.
