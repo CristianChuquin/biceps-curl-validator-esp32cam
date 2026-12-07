@@ -65,7 +65,7 @@ The feedback is **non-blocking**: each pattern is a table of steps (LED state, b
 | Dupont wires, 4 alligator clips, USB-C cable | Connections and power | 7.97 |
 | **Total** | | **36.49** |
 
-(L) = price given by the Bioelectronics Laboratory of Yachay Tech (December 2026). The other values are reference prices from online stores in the United States (December 2026), counting only the share of each multi-pack that is used, without shipping. The 3 kg dumbbell and the laptop were already owned.
+(L) = price given by the Bioelectronics Laboratory of Yachay Tech (December 2026). The other values are reference prices from online stores in the United States (December 2026), counting only the share of each multi-pack that is used, without shipping. The 3 kg dumbbell was already owned; the laptop that runs the monitor belongs to the Bioelectronics Laboratory.
 
 Power and pin notes:
 - The ESP32-CAM is fed at 5 V from the 5V pin of the NodeMCU ESP-32S, which is powered through its USB-C cable; red and black alligator clips carry 5 V and GND (common ground). The firmware disables the brownout reset because the Wi-Fi transmit peaks can briefly pull the supply down; a weak supply therefore shows up as a frozen or missing video stream rather than a reset.
