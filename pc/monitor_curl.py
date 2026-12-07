@@ -221,12 +221,11 @@ class ESP32:
         threading.Thread(target=self._worker, daemon=True).start()
 
     def enviar(self, evento):
-        self.cola.put(evento)
+        self.cola.put((evento, time.time()))       # (v4.1) Guarda la hora del veredicto
 
     def _worker(self):
         while True:
-            ev = self.cola.get()
-            t_cola = time.time()                       # (v4) Momento en que se pidió la orden
+            ev, t_cola = self.cola.get()               # (v4.1) t_cola = hora del veredicto (incluye la espera en la cola)
             for intento in range(3):                   # Hasta 3 intentos
                 try:
                     self.sesion.get(f"{self.base}/{ev}", timeout=3)
@@ -253,7 +252,8 @@ class ESP32:
 #  LECTOR DE VIDEO MJPEG PROPIO
 #  OpenCV a veces acumula retraso o se queda colgado leyendo streams
 #  por WiFi. Este lector busca cada JPEG en los datos que llegan, guarda
-#  solo el último y, si pasan 3 s sin datos, se reconecta solo.
+#  solo el último y se reconecta solo: de inmediato si se cae la conexión
+#  y a los 10 s si la conexión sigue abierta pero no llegan datos.
 # =====================================================================
 class Camara:
     def __init__(self, url):

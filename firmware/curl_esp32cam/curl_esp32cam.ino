@@ -115,13 +115,17 @@ struct Paso {
   uint16_t ms;      // Duración del paso en milisegundos
 };
 
-// Repetición CORRECTA: LED verde + un bip corto y agudo (800 ms en total)
+// Las frecuencias (agudo, grave, melodía) solo se oyen con BUZZER_PASIVO 1.
+// Con el buzzer ACTIVO de este montaje todos los pitidos tienen el mismo tono
+// y los patrones se distinguen por la cantidad y la duración de los pitidos.
+
+// Repetición CORRECTA: LED verde + un bip corto (agudo con buzzer pasivo) (800 ms en total)
 const Paso PASOS_OK[] = {
   {1, 0, 2200, 150},   // Verde + bip de 150 ms
   {1, 0,    0, 650},   // Verde encendido un poco más, en silencio
 };
 
-// Repetición INCORRECTA: LED rojo + tres pitidos graves (1260 ms en total)
+// Repetición INCORRECTA: LED rojo + tres pitidos (graves con buzzer pasivo) (1260 ms en total)
 const Paso PASOS_ERROR[] = {
   {0, 1, 350, 220}, {0, 1, 0, 100},   // Pitido 1 + pausa
   {0, 1, 350, 220}, {0, 1, 0, 100},   // Pitido 2 + pausa
@@ -129,7 +133,7 @@ const Paso PASOS_ERROR[] = {
   {0, 1,   0, 300},                   // Rojo encendido un poco más
 };
 
-// SERIE TERMINADA: tres notas ascendentes + LEDs alternando (2080 ms en total)
+// SERIE TERMINADA: tres pitidos, el último más largo (notas ascendentes con buzzer pasivo) + LEDs alternando (2080 ms en total)
 const Paso PASOS_FIN[] = {
   {0, 0, 1000, 180}, {0, 0, 0, 60},   // Nota 1 (grave) + pausa
   {0, 0, 1500, 180}, {0, 0, 0, 60},   // Nota 2 (media) + pausa

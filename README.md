@@ -44,10 +44,12 @@ A repetition is **correct only if every criterion is met**. Half repetitions are
 
 | Event | LEDs | Buzzer |
 |---|---|---|
-| Ready / start (`/start`) | 2 blinks | 2 beeps |
-| Correct repetition (`/ok`) | green | 1 high beep |
-| Incorrect repetition (`/error`) | red | 3 low beeps |
-| Set complete (`/done`) | alternating | 3-note melody |
+| Ready / start (`/start`) | 2 blinks | 2 short beeps (80 ms) |
+| Correct repetition (`/ok`) | green | 1 beep (150 ms) |
+| Incorrect repetition (`/error`) | red | 3 beeps (220 ms each) |
+| Set complete (`/done`) | alternating | 3 beeps, the last one longer (180, 180, 400 ms) |
+
+The buzzer used here is **active**, so every beep has the buzzer's own fixed pitch and the patterns differ in the number and length of the beeps. The frequencies written in the firmware (high beep, low beeps, rising 3-note melody) are only played with a passive buzzer (`#define BUZZER_PASIVO 1`).
 
 The feedback is **non-blocking**: each pattern is a table of steps (LED state, buzzer tone, duration) that `loop()` advances with `millis()`, so the main loop never waits inside a `delay()`. Commands arriving while a pattern plays wait in the FreeRTOS queue (8 events) and play in order; none is lost. The timing of every pattern is the same as in the original blocking version (start 640 ms, correct 800 ms, incorrect 1260 ms, set complete 2080 ms).
 
@@ -60,6 +62,10 @@ The feedback is **non-blocking**: each pattern is a table of steps (LED state, b
 | Green LED + 220 Ω (GPIO 14), red LED + 220 Ω (GPIO 15) | Visual verdict |
 | Active buzzer (GPIO 13) | Sound verdict |
 | Breadboards, Dupont wires, alligator clips, USB-C cable | Assembly and power |
+
+Power and pin notes:
+- The ESP32-CAM is fed at 5 V through the breadboard rail (alligator clips). The firmware disables the brownout reset because the Wi-Fi transmit peaks can briefly pull the supply down; a weak supply therefore shows up as a frozen or missing video stream rather than a reset.
+- GPIO 13, 14 and 15 are shared with the microSD slot of the ESP32-CAM: **leave the microSD slot empty**.
 | Laptop (Windows 11) | Pose estimation and user interface |
 | 3 kg dumbbell, neon lime coating | Load (the analysis does not depend on the weight) |
 
@@ -87,7 +93,7 @@ The feedback is **non-blocking**: each pattern is a table of steps (LED state, b
 
 ### PC monitor
 ```bash
-pip install -r pc/requirements.txt
+pip install -r pc/requirements.txt   # Python 3.11 or 3.12; mediapipe is pinned to 0.10.21
 # connect the laptop to the Wi-Fi network "CurlMonitor" (password set in the firmware)
 python pc/monitor_curl.py --reps 7 --brazo der --etiqueta correcta
 ```
@@ -101,7 +107,7 @@ Each session writes three CSV files to `pc/datos_validacion/` (never overwritten
 |---|---|---|
 | `reps_*.csv` | repetition | set, true label (chosen **before** the set), minimum elbow angle, maximum trunk sway, maximum elbow drift, duration, verdict, reason, live warning, video gap during the repetition, how it ended |
 | `frames_*.csv` | processed image | elbow angle, trunk sway, elbow drift, state, processing latency (JPEG arrival → verdict) |
-| `comandos_*.csv` | command to the ESP32 | event, round-trip time of the HTTP request |
+| `comandos_*.csv` | command to the ESP32 | event, round-trip time from the verdict to the ESP32 reply (includes waiting in the PC send queue) |
 
 The display is shown at twice the stream size with larger text (`ESCALA_PANTALLA`, `LETRA`). Pose estimation still runs on the original 480×320 image, and **the classification rules and thresholds are unchanged from v3**.
 

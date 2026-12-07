@@ -1,5 +1,6 @@
+# Python 3.11 or 3.12 (MediaPipe 0.10.21 has no wheels for Python 3.13)
 opencv-python
-mediapipe  # uses the legacy mp.solutions.pose API
-numpy
+mediapipe==0.10.21   # last release with the legacy mp.solutions.pose API used by monitor_curl.py
+numpy<2              # required by mediapipe 0.10.21
 requests
-matplotlib>=3.7   # analizar_validacion.py
+matplotlib>=3.7      # analizar_validacion.py
