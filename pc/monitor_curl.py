@@ -1,6 +1,6 @@
 """
 =====================================================================
- MONITOR DE CURL DE BÍCEPS CON ESP32-CAM + MEDIAPIPE POSE  (v4)
+ MONITOR DE CURL DE BÍCEPS CON ESP32-CAM + MEDIAPIPE POSE  (v4.2)
 =====================================================================
  Qué hace este programa:
   1. Recibe el video del ESP32-CAM por WiFi con un lector propio
@@ -22,17 +22,29 @@
      La etiqueta real (lo que el participante VA a hacer) se elige antes
      de cada serie; cambiarla abre una serie nueva.
   9. (v4) Pantalla al doble de tamaño y letras grandes (accesibilidad).
+ 10. (v4.2) CALIBRACIÓN POR USUARIO (botón o tecla C, o --calibrar):
+     durante 15 s la persona hace curls lentos y completos; se mide su
+     rango (percentiles 5 y 95 del ángulo) y se guarda en
+     calibraciones/<usuario>.json, que se vuelve a cargar al abrir el
+     programa con el mismo --usuario. Las líneas de INICIO y META solo se
+     RELAJAN si la persona no llega a las de fábrica (140 y 65 grados);
+     nunca se vuelven más exigentes.
+ 11. (v4.2) SERIE "ÁNGULO FIJO" (botón o tecla G): no juzga repeticiones;
+     la persona mantiene posiciones fijas mientras un ayudante mide el
+     codo con un goniómetro, para comparar el ángulo del sistema.
 
  v1-v3: Luis Tobar (Laboratorio de Bioelectrónica, Yachay Tech).
  v4: registro de datos y pantalla grande, Cristian Chuquín. Los criterios
      de clasificación y los umbrales NO cambian respecto a v3.
+ v4.2: calibración por usuario y serie de ángulo fijo (goniómetro).
 
  Uso:
-    python monitor_curl.py --reps 7 --brazo der --etiqueta correcta
+    python monitor_curl.py --reps 7 --brazo der --etiqueta correcta --usuario cristian --calibrar
 =====================================================================
 """
 import argparse    # Leer opciones de la línea de comandos (--ip, --reps, --brazo)
 import csv         # (v4) Guardar los datos en archivos CSV
+import json        # (v4.2) Guardar la calibración de cada usuario
 import math        # Funciones matemáticas
 import os          # (v4) Carpeta de datos
 import queue       # Cola de órdenes para el ESP32
@@ -58,6 +70,11 @@ ANG_ABAJO = 140          # INICIO: el brazo cuenta como "abajo" por encima de es
 ANG_INICIO_REP = 120     # Al bajar de esto se considera que empezó a subir
 ANG_ARRIBA = 65          # META: hay que llegar por debajo de esto
 REBOTE = 20              # Grados de cambio de dirección para detectar medias repeticiones
+# (v4.2) Calibración por usuario: solo puede RELAJAR las líneas de fábrica de arriba
+TIEMPO_CALIBRACION = 15.0   # Segundos de curls lentos y completos
+MARGEN_CALIBRACION = 10     # La META queda 10 grados por encima de la flexión máxima medida
+                            # y el INICIO 10 grados por debajo de la extensión máxima medida
+ARCO_MINIMO = 40            # Si INICIO - META queda por debajo de esto, la calibración no vale
 
 # =====================================================================
 #  TÉCNICA
@@ -84,10 +101,12 @@ VENTANA = "Curl Monitor - ESP32-CAM"   # Título de la ventana
 ESCALA_PANTALLA = 2      # La imagen de 480x320 se muestra al doble (960x640)
 LETRA = 1.0              # Multiplicador extra del tamaño de letra (sube a 1.2 si aún se ve pequeña)
 CARPETA_DATOS = os.path.join(os.path.dirname(os.path.abspath(__file__)), "datos_validacion")
+CARPETA_CALIBRACION = os.path.join(os.path.dirname(os.path.abspath(__file__)), "calibraciones")
 # Etiqueta real de cada serie: lo que el participante VA a hacer (se anota ANTES)
 ETIQUETAS = ["correcta", "balanceo", "codo_separado", "rapida", "media_rep"]
 NOMBRE_ETIQUETA = {"correcta": "CORRECTA", "balanceo": "BALANCEO", "codo_separado": "CODO SEPARADO",
-                   "rapida": "RAPIDA", "media_rep": "MEDIA REP"}
+                   "rapida": "RAPIDA", "media_rep": "MEDIA REP",
+                   "angulo_fijo": "ANGULO FIJO"}   # (v4.2) Serie sin juicio, para el goniómetro
 
 LM = mp.solutions.pose.PoseLandmark
 # Puntos de cada brazo: hombro, codo, muñeca, cadera ("izq"/"der" = brazos de la persona)
@@ -158,7 +177,7 @@ class Registro:
     CAMPOS_REP = ["hora", "t_s", "serie", "etiqueta_real", "n_rep_serie", "brazo",
                   "ang_min_deg", "max_balanceo_deg", "max_sep_codo_deg", "duracion_s",
                   "desde_inicio", "bajo_completo", "veredicto", "motivo",
-                  "aviso_en_vivo", "corte_video", "fin"]
+                  "aviso_en_vivo", "corte_video", "fin", "umbral_inicio_deg", "umbral_meta_deg"]
     CAMPOS_FRAME = ["hora", "t_s", "frame_id", "serie", "etiqueta_real", "visible", "estado",
                     "ang_codo_deg", "balanceo_deg", "sep_codo_deg", "latencia_proc_ms", "eventos"]
     CAMPOS_CMD = ["hora", "t_s", "evento", "ida_vuelta_ms", "enviado"]
@@ -322,8 +341,11 @@ class Camara:
 #  empezaste a subir de nuevo sin haber bajado (media repetición).
 # =====================================================================
 class MonitorCurl:
-    def __init__(self, objetivo, brazo, etiqueta="correcta", registro=None):
+    def __init__(self, objetivo, brazo, etiqueta="correcta", registro=None, usuario="participante"):
         self.objetivo = objetivo
+        self.usuario = usuario                         # (v4.2) Nombre con el que se guarda su calibración
+        self.ang_abajo, self.ang_inicio_rep, self.ang_arriba = ANG_ABAJO, ANG_INICIO_REP, ANG_ARRIBA
+        self.calibrando, self.calib_angs, self.calib_fin = False, [], 0.0
         self.brazo_cfg = brazo
         self.etiqueta = etiqueta                       # (v4) Lo que el participante VA a hacer
         self.registro = registro
@@ -340,7 +362,65 @@ class MonitorCurl:
         self.flash_color, self.flash_hasta = None, 0   # Borde de color al acertar/fallar
         self.lado = "der" if self.brazo_cfg == "auto" else self.brazo_cfg
         self._reset_tracking()
-        self.mensaje("Baja el brazo a la linea de INICIO", BLANCO, duracion=999)
+        if self.etiqueta == "angulo_fijo":
+            self.mensaje("ANGULO FIJO: manten cada posicion 5 s", BLANCO, duracion=999)
+        else:
+            self.mensaje("Baja el brazo a la linea de INICIO", BLANCO, duracion=999)
+
+    # ---------- (v4.2) Calibración por usuario ----------
+    def ruta_calibracion(self):
+        return os.path.join(CARPETA_CALIBRACION, f"{self.usuario}.json")
+
+    def aplicar_calibracion(self, datos):
+        self.ang_abajo = int(datos["umbral_inicio_deg"])
+        self.ang_arriba = int(datos["umbral_meta_deg"])
+        self.ang_inicio_rep = self.ang_abajo - (ANG_ABAJO - ANG_INICIO_REP)
+
+    def cargar_calibracion(self):
+        """Carga la calibración guardada de este usuario, si existe."""
+        try:
+            with open(self.ruta_calibracion(), encoding="utf-8") as f:
+                datos = json.load(f)
+        except (OSError, ValueError, KeyError):
+            return None
+        self.aplicar_calibracion(datos)
+        return datos
+
+    def iniciar_calibracion(self):
+        self.calibrando, self.calib_angs = True, []
+        self.calib_fin = time.time() + TIEMPO_CALIBRACION
+        self._reset_tracking()
+
+    def _paso_calibracion(self, ang, ahora):
+        """Guarda el ángulo; al terminar el tiempo calcula y guarda los umbrales de este usuario."""
+        self.calib_angs.append(ang)
+        faltan = self.calib_fin - ahora
+        if faltan > 0:
+            self.mensaje(f"CALIBRANDO: curls lentos y completos  {faltan:.0f} s", AMARILLO, duracion=1)
+            return
+        self.calibrando = False
+        if len(self.calib_angs) < 30:
+            self.mensaje("Calibracion no valida: no se vio el brazo. Repite (C)", ROJO, duracion=4)
+            return
+        a = np.array(self.calib_angs)
+        ext, flex = float(np.percentile(a, 95)), float(np.percentile(a, 5))
+        inicio = min(ANG_ABAJO, round(ext - MARGEN_CALIBRACION))
+        meta = max(ANG_ARRIBA, round(flex + MARGEN_CALIBRACION))
+        if inicio - meta < ARCO_MINIMO:
+            self.mensaje("Calibracion no valida: haz curls completos. Repite (C)", ROJO, duracion=4)
+            return
+        datos = {"usuario": self.usuario, "fecha": datetime.now().isoformat(timespec="seconds"),
+                 "extension_max_deg": round(ext, 1), "flexion_max_deg": round(flex, 1),
+                 "imagenes": len(self.calib_angs),
+                 "umbral_inicio_deg": inicio, "umbral_meta_deg": meta}
+        os.makedirs(CARPETA_CALIBRACION, exist_ok=True)
+        with open(self.ruta_calibracion(), "w", encoding="utf-8") as f:
+            json.dump(datos, f, indent=2, ensure_ascii=False)
+        self.aplicar_calibracion(datos)
+        print(f"[CALIBRACION] {datos}")
+        self.mensaje(f"Calibrado: INICIO {inicio}, META {meta} (rango {flex:.0f}-{ext:.0f})", VERDE, duracion=4)
+        self.estado, self.listo = "ABAJO", False
+        self.esperar_inicio = True                     # No juzga nada hasta que el brazo vuelva a INICIO
 
     def _reset_tracking(self):
         self.estado = "ABAJO"
@@ -351,6 +431,7 @@ class MonitorCurl:
         self.giro = 1
         self.fallo = False
         self.motivo_vivo = ""                          # (v4) Motivo del aviso en vivo, para el CSV
+        self.esperar_inicio = False                    # (v4.2) True justo después de calibrar
 
     def mensaje(self, texto, color, duracion=TIEMPO_MENSAJE):
         self.msg, self.msg_color, self.msg_hasta = texto, color, time.time() + duracion
@@ -405,7 +486,8 @@ class MonitorCurl:
                           bajo_completo="si" if bajo_completo else "no",
                           veredicto="incorrecta" if (self.fallo or errores) else "correcta",
                           motivo="; ".join(motivos), aviso_en_vivo="si" if self.fallo else "no",
-                          corte_video="si" if self.corte_video else "no", fin=fin)
+                          corte_video="si" if self.corte_video else "no", fin=fin,
+                          umbral_inicio_deg=self.ang_abajo, umbral_meta_deg=self.ang_arriba)
 
     def procesar(self, landmarks, w, h):
         """Analiza un cuadro. Devuelve (datos_para_dibujar, órdenes_para_el_ESP32)."""
@@ -450,12 +532,20 @@ class MonitorCurl:
         dev_torso = 0.0
         dev_brazo = 0.0
 
+        # (v4.2) Calibración y serie de ángulo fijo: se mide, pero no se juzga ninguna repetición
+        sin_juicio = self.calibrando or self.etiqueta == "angulo_fijo"
+        if self.calibrando:
+            self._paso_calibracion(ang, ahora)
+
         # ---------- Máquina de estados ----------
-        if self.estado == "ABAJO":
-            if ang > ANG_ABAJO:
+        if sin_juicio:
+            pass
+        elif self.estado == "ABAJO":
+            if ang > self.ang_abajo:
                 self.listo = True
+                self.esperar_inicio = False
                 self.torso_base, self.brazo_base = self.torso_s, self.brazo_s
-            elif ang < ANG_INICIO_REP:
+            elif ang < self.ang_inicio_rep and not self.esperar_inicio:
                 self._iniciar_rep(ahora, ang, desde_abajo=self.listo)
 
         elif self.estado == "EN_REP":
@@ -477,7 +567,7 @@ class MonitorCurl:
             elif self.fase == "baja":
                 self.max_local = max(self.max_local, ang)
 
-            if ang > ANG_ABAJO:                                    # Volvió a INICIO: rep completa
+            if ang > self.ang_abajo:                                    # Volvió a INICIO: rep completa
                 eventos += self._evaluar(ahora - self.t_ini, bajo_completo=True)
                 self.estado, self.listo = "ABAJO", True
                 self.torso_base, self.brazo_base = self.torso_s, self.brazo_s
@@ -493,11 +583,11 @@ class MonitorCurl:
         info = {
             "puntos": (hombro, codo, muneca, cadera),
             "ang": ang,
-            "progreso": float(np.clip((ANG_ABAJO - ang) / (ANG_ABAJO - ANG_ARRIBA), 0, 1)),
-            "guia_inicio": punto_antebrazo(hombro, codo, largo, ANG_ABAJO, self.giro),
-            "guia_meta": punto_antebrazo(hombro, codo, largo, ANG_ARRIBA, self.giro),
+            "progreso": float(np.clip((self.ang_abajo - ang) / (self.ang_abajo - self.ang_arriba), 0, 1)),
+            "guia_inicio": punto_antebrazo(hombro, codo, largo, self.ang_abajo, self.giro),
+            "guia_meta": punto_antebrazo(hombro, codo, largo, self.ang_arriba, self.giro),
             "arco": [punto_antebrazo(hombro, codo, largo, a, self.giro)
-                     for a in range(ANG_ABAJO, ANG_ARRIBA - 1, -6)],
+                     for a in range(self.ang_abajo, self.ang_arriba - 1, -6)],
             "en_rep": self.estado == "EN_REP",
             "dev_torso": dev_torso,
             "dev_brazo": dev_brazo,
@@ -510,7 +600,7 @@ class MonitorCurl:
         errores = []
         if not self.desde_abajo:
             errores.append("empieza desde INICIO")
-        if self.min_ang > ANG_ARRIBA:
+        if self.min_ang > self.ang_arriba:
             errores.append("sube hasta la META")
         if not bajo_completo:
             errores.append("baja hasta INICIO")
@@ -571,8 +661,10 @@ def calcular_botones(w, h, monitor, rotar_180, espejo):
         [("reiniciar", "Nueva serie"), ("menos", "Reps -"), ("mas", "Reps +"), ("salir", "Salir")],
         [("brazo", f"Brazo: {monitor.brazo_cfg.upper()}"),
          ("girar", f"Girar 180: {'SI' if rotar_180 else 'NO'}"),
-         ("espejo", f"Espejo: {'SI' if espejo else 'NO'}")],
-        [("etiqueta", f"Etiqueta (tecla E): {NOMBRE_ETIQUETA[monitor.etiqueta]}")],
+         ("espejo", f"Espejo: {'SI' if espejo else 'NO'}"),
+         ("calibrar", "Calibrar (C)")],
+        [("etiqueta", f"Etiqueta (tecla E): {NOMBRE_ETIQUETA[monitor.etiqueta]}"),
+         ("angulo", "Angulo fijo (G)")],
     ]
     botones = []
     for i, fila in enumerate(filas):
@@ -731,10 +823,12 @@ def main():
     ap.add_argument("--ip", default="192.168.4.1", help="IP del ESP32-CAM (por defecto 192.168.4.1)")
     ap.add_argument("--reps", type=int, help="repeticiones objetivo")
     ap.add_argument("--brazo", choices=["auto", "izq", "der"], default="auto")
-    ap.add_argument("--etiqueta", choices=ETIQUETAS,
+    ap.add_argument("--etiqueta", choices=ETIQUETAS + ["angulo_fijo"],
                     help="(v4) qué va a hacer el participante en la primera serie")
     ap.add_argument("--datos", default=CARPETA_DATOS, help="(v4) carpeta donde se guardan los CSV")
     ap.add_argument("--sin-datos", action="store_true", help="(v4) no guardar CSV (uso normal, sin validación)")
+    ap.add_argument("--usuario", default="participante", help="(v4.2) nombre para guardar y cargar su calibración")
+    ap.add_argument("--calibrar", action="store_true", help="(v4.2) calibrar al empezar (15 s de curls completos)")
     args = ap.parse_args()
 
     objetivo = args.reps
@@ -755,7 +849,14 @@ def main():
         time.sleep(3)
     print("ESP32 conectado.")
     cam = Camara(f"http://{args.ip}:81/stream")
-    monitor = MonitorCurl(objetivo, args.brazo, etiqueta, registro)
+    monitor = MonitorCurl(objetivo, args.brazo, etiqueta, registro, usuario=args.usuario)
+    cal = monitor.cargar_calibracion()                 # (v4.2) Calibración guardada de este usuario
+    if cal:
+        print(f"[CALIBRACION] {args.usuario}: INICIO {cal['umbral_inicio_deg']}, META {cal['umbral_meta_deg']}")
+    else:
+        print(f"[CALIBRACION] {args.usuario}: sin calibrar, umbrales de fabrica ({ANG_ABAJO} y {ANG_ARRIBA})")
+    if args.calibrar:
+        monitor.iniciar_calibracion()
     esp.enviar("start")
 
     estado = {"rotar": ROTAR_180, "espejo": CORREGIR_ESPEJO, "salir": False,
@@ -775,7 +876,17 @@ def main():
             esp.enviar("start")
             print(f"[SERIE {monitor.serie}] {NOMBRE_ETIQUETA[monitor.etiqueta]}")
         elif accion == "etiqueta":                     # (v4) Cambiar la etiqueta abre una serie nueva
-            monitor.etiqueta = ETIQUETAS[(ETIQUETAS.index(monitor.etiqueta) + 1) % len(ETIQUETAS)]
+            if monitor.etiqueta in ETIQUETAS:
+                monitor.etiqueta = ETIQUETAS[(ETIQUETAS.index(monitor.etiqueta) + 1) % len(ETIQUETAS)]
+            else:                                      # Desde "ángulo fijo" vuelve a la primera
+                monitor.etiqueta = ETIQUETAS[0]
+            monitor.reiniciar()
+            esp.enviar("start")
+            print(f"[SERIE {monitor.serie}] {NOMBRE_ETIQUETA[monitor.etiqueta]}")
+        elif accion == "calibrar":                     # (v4.2)
+            monitor.iniciar_calibracion()
+        elif accion == "angulo":                       # (v4.2) Serie de ángulo fijo (goniómetro)
+            monitor.etiqueta = "angulo_fijo"
             monitor.reiniciar()
             esp.enviar("start")
             print(f"[SERIE {monitor.serie}] {NOMBRE_ETIQUETA[monitor.etiqueta]}")
@@ -829,7 +940,8 @@ def main():
                 if registro:                           # (v4) Una fila por imagen
                     registro.frame(frame_id=fid, serie=monitor.serie, etiqueta_real=monitor.etiqueta,
                                    visible="si" if info else "no",
-                                   estado="TERMINADO" if monitor.terminado else monitor.estado,
+                                   estado=("CALIBRACION" if monitor.calibrando else
+                                           "TERMINADO" if monitor.terminado else monitor.estado),
                                    ang_codo_deg=num(info["ang"]) if info else "",
                                    balanceo_deg=num(info["dev_torso"]) if info else "",
                                    sep_codo_deg=num(info["dev_brazo"]) if info else "",
@@ -864,7 +976,8 @@ def main():
 
             k = cv2.waitKey(10) & 0xFF                 # Las teclas siguen funcionando como respaldo
             atajos = {ord("q"): "salir", ord("r"): "reiniciar", ord("+"): "mas", ord("-"): "menos",
-                      ord("b"): "brazo", ord("v"): "girar", ord("h"): "espejo", ord("e"): "etiqueta"}
+                      ord("b"): "brazo", ord("v"): "girar", ord("h"): "espejo", ord("e"): "etiqueta",
+                      ord("c"): "calibrar", ord("g"): "angulo"}
             if k in atajos:
                 ejecutar(atajos[k])
             if cv2.getWindowProperty(VENTANA, cv2.WND_PROP_VISIBLE) < 1:   # Se cerró con la X

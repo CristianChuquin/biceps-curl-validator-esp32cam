@@ -2,3 +2,4 @@ __pycache__/
 *.pyc
 .venv/
 pc/datos_validacion/
+pc/calibraciones/

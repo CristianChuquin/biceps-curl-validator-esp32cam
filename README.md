@@ -55,16 +55,20 @@ The feedback is **non-blocking**: each pattern is a table of steps (LED state, b
 
 ## Hardware
 
-| Part | Role |
-|---|---|
-| ESP32-CAM AI Thinker (camera module marked OV3660; the firmware auto-detects the sensor) | Video capture, Wi-Fi access point, LED/buzzer control |
-| NodeMCU ESP-32S (ESP32-WROOM-32) | USB-to-serial bridge to program the ESP32-CAM |
-| Green LED + 220 Ω (GPIO 14), red LED + 220 Ω (GPIO 15) | Visual verdict |
-| Active buzzer (GPIO 13) | Sound verdict |
-| Breadboards, Dupont wires, alligator clips, USB-C cable | Assembly and power |
+| Part | Role | Cost (USD) |
+|---|---|---:|
+| ESP32-CAM AI Thinker (camera module marked OV3660; the firmware auto-detects the sensor) | Video capture, Wi-Fi access point, LED/buzzer control | 15.00 (L) |
+| NodeMCU ESP-32S (ESP32-WROOM-32) | USB-to-serial bridge to program the ESP32-CAM; its 5V pin powers the ESP32-CAM | 7.00 |
+| Green LED + 220 Ω (GPIO 14), red LED + 220 Ω (GPIO 15) | Visual verdict | 1.00 (L) |
+| Active buzzer (GPIO 13) | Sound verdict | 0.52 |
+| Breadboard | Assembly | 5.00 (L) |
+| Dupont wires, 4 alligator clips, USB-C cable | Connections and power | 7.97 |
+| **Total** | | **36.49** |
+
+(L) = price given by the Bioelectronics Laboratory of Yachay Tech (December 2026). The other values are reference prices from online stores in the United States (December 2026), counting only the share of each multi-pack that is used, without shipping. The 3 kg dumbbell and the laptop were already owned.
 
 Power and pin notes:
-- The ESP32-CAM is fed at 5 V through the breadboard rail (alligator clips). The firmware disables the brownout reset because the Wi-Fi transmit peaks can briefly pull the supply down; a weak supply therefore shows up as a frozen or missing video stream rather than a reset.
+- The ESP32-CAM is fed at 5 V from the 5V pin of the NodeMCU ESP-32S, which is powered through its USB-C cable; red and black alligator clips carry 5 V and GND (common ground). The firmware disables the brownout reset because the Wi-Fi transmit peaks can briefly pull the supply down; a weak supply therefore shows up as a frozen or missing video stream rather than a reset.
 - GPIO 13, 14 and 15 are shared with the microSD slot of the ESP32-CAM: **leave the microSD slot empty**.
 | Laptop (Windows 11) | Pose estimation and user interface |
 | 3 kg dumbbell, neon lime coating | Load (the analysis does not depend on the weight) |
@@ -95,27 +99,33 @@ Power and pin notes:
 ```bash
 pip install -r pc/requirements.txt   # Python 3.11 or 3.12; mediapipe is pinned to 0.10.21
 # connect the laptop to the Wi-Fi network "CurlMonitor" (password set in the firmware)
-python pc/monitor_curl.py --reps 7 --brazo der --etiqueta correcta
+python pc/monitor_curl.py --reps 7 --brazo der --etiqueta correcta --usuario cristian --calibrar
 ```
-Options: `--ip` (default 192.168.4.1), `--reps` (target repetitions), `--brazo auto|izq|der` (arm to track), `--etiqueta correcta|balanceo|codo_separado|rapida|media_rep` (true label of the first set; asked in the console if omitted), `--datos` (folder for the CSV files), `--sin-datos` (do not save data).
-Keyboard: `q` quit · `r` new set · `e` next label (also opens a new set) · `+`/`−` target reps · `b` arm · `v` rotate 180° · `h` mirror.
+Options: `--ip` (default 192.168.4.1), `--reps` (target repetitions), `--brazo auto|izq|der` (arm to track), `--etiqueta correcta|balanceo|codo_separado|rapida|media_rep` (true label of the first set; asked in the console if omitted), `--datos` (folder for the CSV files), `--sin-datos` (do not save data), `--usuario` (name under which the calibration is saved and loaded), `--calibrar` (calibrate at start).
+Keyboard: `q` quit · `r` new set · `e` next label (also opens a new set) · `c` calibrate · `g` fixed-angle set · `+`/`−` target reps · `b` arm · `v` rotate 180° · `h` mirror.
+
+### Per-user calibration (v4.2)
+With `--calibrar`, the **Calibrar** button or the `c` key, the person performs slow, full curls for 15 s. The monitor takes the 5th and 95th percentiles of the elbow angle as that person's flexion and extension, and stores them with the resulting lines in `pc/calibraciones/<usuario>.json`, which is loaded again whenever the monitor starts with the same `--usuario`. The START line becomes `min(140°, extension − 10°)` and the TARGET line `max(65°, flexion + 10°)`: calibration can only **relax** the factory lines for a person who cannot reach them, never make them stricter, and it is rejected if the two lines end up less than 40° apart. After calibrating, nothing is judged until the arm returns to START. The lines in force are written to every row of `reps_*.csv`.
+
+### Fixed-angle set for the goniometer check (v4.2)
+The **Angulo fijo** button or the `g` key opens a set labelled `angulo_fijo` in which no repetition is judged. The participant holds each position (full extension, 90° and maximum flexion) for about 5 s while a helper measures the elbow with a goniometer and writes the readings (flexion, 0° = full extension) in `pc/datos_validacion/goniometro.csv`. The analysis script finds the still periods (elbow angle changing less than 4° for at least 2 s) and compares their median with 180° − the goniometer reading.
 
 ### Data logging for validation (v4)
 Each session writes three CSV files to `pc/datos_validacion/` (never overwritten; every row is flushed to disk at once):
 
 | File | One row per | Main columns |
 |---|---|---|
-| `reps_*.csv` | repetition | set, true label (chosen **before** the set), minimum elbow angle, maximum trunk sway, maximum elbow drift, duration, verdict, reason, live warning, video gap during the repetition, how it ended |
-| `frames_*.csv` | processed image | elbow angle, trunk sway, elbow drift, state, processing latency (JPEG arrival → verdict) |
+| `reps_*.csv` | repetition | set, true label (chosen **before** the set), minimum elbow angle, maximum trunk sway, maximum elbow drift, duration, verdict, reason, live warning, video gap during the repetition, how it ended, START and TARGET lines in force |
+| `frames_*.csv` | processed image | elbow angle, trunk sway, elbow drift, state (`CALIBRACION` during calibration), processing latency (JPEG arrival → verdict) |
 | `comandos_*.csv` | command to the ESP32 | event, round-trip time from the verdict to the ESP32 reply (includes waiting in the PC send queue) |
 
-The display is shown at twice the stream size with larger text (`ESCALA_PANTALLA`, `LETRA`). Pose estimation still runs on the original 480×320 image, and **the classification rules and thresholds are unchanged from v3**.
+The display is shown at twice the stream size with larger text (`ESCALA_PANTALLA`, `LETRA`). Pose estimation still runs on the original 480×320 image, and **the classification rules and factory thresholds are unchanged from v3**; v4.2 only adds the optional per-user calibration and the fixed-angle set.
 
 ### Analysis of the validation data
 ```bash
 python pc/analizar_validacion.py --datos pc/datos_validacion
 ```
-Reads every `reps_*`, `frames_*` and `comandos_*` file in the folder and writes to `<datos>/resultados/`: the confusion matrix and metrics (positive class = incorrect repetition; sensitivity, specificity, accuracy, F1), results by label, sensitivity per error type, frame rate per set, processing latency and command round-trip time (median and range), and a figure of elbow angle versus time for one set of each label. Repetitions with a video gap (`corte_video = si`) are excluded and reported; the metrics are repeated with them counted as errors.
+Reads every `reps_*`, `frames_*` and `comandos_*` file in the folder and writes to `<datos>/resultados/`: the confusion matrix and metrics (positive class = incorrect repetition; sensitivity, specificity, accuracy, F1), results by label, sensitivity per error type, frame rate per set, processing latency and command round-trip time (median and range), a figure of elbow angle versus time for one set of each label, 95 % Wilson confidence intervals of every proportion, the measured range of motion (5th–95th percentiles of the elbow angle in the correct sets), the stored calibrations and, if `goniometro.csv` is filled in, the error of the elbow angle against the goniometer. Repetitions with a video gap (`corte_video = si`) are excluded and reported; the metrics are repeated with them counted as errors.
 
 What the participant **actually** did comes from the phone video, not from the CSV. On the first run the script creates `revision_series.csv` (one row per set: repetitions performed, default 7, and CSV repetition numbers that were extra detections). Fill it in from the video and run the script again. A repetition performed but not detected counts against the system; an extra detection is reported as a false alarm, outside the matrix.
 
@@ -124,7 +134,7 @@ Frame the camera so that **shoulder, elbow, wrist and hip** of the working arm a
 ## Known limitations
 - 2-D analysis from a single camera: the measured angle depends on the camera position.
 - About 10 frames per second on the ESP32-CAM stream.
-- Fixed thresholds, not tuned per person.
+- Factory thresholds are the same for everyone; the per-user calibration only relaxes them for a person with a smaller range of motion.
 - Firmware v1 played the feedback patterns with blocking `delay()` calls (up to 650 ms); the current firmware is non-blocking (same patterns and timing).
 - v3 did not save data and showed *"codo pegado al cuerpo"* when the elbow moved away from the trunk; v4 saves the CSV files above and shows *"pega el codo al cuerpo"* ("keep the elbow close to the body").
 

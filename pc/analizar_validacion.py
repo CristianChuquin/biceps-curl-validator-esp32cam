@@ -16,6 +16,14 @@
    - fps por serie, latencia de procesamiento e ida y vuelta de las
      órdenes al ESP32 (mediana y rango).
    - Gráfica de ángulo del codo vs tiempo, una serie de cada etiqueta.
+   - (v2) Intervalos de confianza del 95 % (Wilson) de cada proporción.
+   - (v2) Comparación con el goniómetro: en la serie "angulo_fijo" busca
+     los tramos quietos (el ángulo varía menos de 4 grados durante al
+     menos 2 s), toma la mediana de cada uno y la compara con la lectura
+     del goniómetro anotada en goniometro.csv (flexión: 0 = extensión).
+     Ángulo del sistema esperado = 180 - flexión del goniómetro.
+   - (v2) Rango de movimiento medido: percentiles 5 y 95 del ángulo del
+     codo en las series correctas, y la calibración guardada.
 
  REVISIÓN DEL VIDEO (revision_series.csv)
    El CSV solo sabe lo que el sistema DETECTÓ. Lo que el participante
@@ -54,6 +62,7 @@ import matplotlib.pyplot as plt
 ANG_ABAJO, ANG_INICIO_REP, ANG_ARRIBA = 140, 120, 65
 
 ETIQUETAS = ["correcta", "balanceo", "codo_separado", "rapida", "media_rep"]
+VENTANA_QUIETO, RANGO_QUIETO, DURACION_QUIETO = 1.0, 4.0, 2.0   # s, grados, s (goniómetro)
 NOMBRE_EN = {"correcta": "Correct", "balanceo": "Trunk sway", "codo_separado": "Elbow drift",
              "rapida": "Too fast", "media_rep": "Half repetition"}
 # Motivos del monitor (en español en pantalla) traducidos para el informe
@@ -132,6 +141,79 @@ def metricas(tp, fn, tn, fp):
     )
 
 
+def wilson(aciertos, total, z=1.96):
+    """Intervalo de confianza del 95 % de una proporción (Wilson). None si no hay datos."""
+    if not total:
+        return None
+    p = aciertos / total
+    centro = (p + z * z / (2 * total)) / (1 + z * z / total)
+    margen = z * ((p * (1 - p) / total + z * z / (4 * total * total)) ** 0.5) / (1 + z * z / total)
+    return (max(0.0, centro - margen), min(1.0, centro + margen))
+
+
+def metricas_ic(tp, fn, tn, fp):
+    """Intervalos de Wilson de sensibilidad, especificidad y exactitud."""
+    return OrderedDict(sensitivity=wilson(tp, tp + fn), specificity=wilson(tn, tn + fp),
+                       accuracy=wilson(tp + tn, tp + tn + fp + fn))
+
+
+def ic_txt(ic):
+    return "---" if not ic else f"{100 * ic[0]:.0f}--{100 * ic[1]:.0f}\\,\\%"
+
+
+def tramos_quietos(fs):
+    """Tramos en los que el ángulo cambia menos de RANGO_QUIETO durante al menos DURACION_QUIETO s."""
+    pts = [(flt(f["t_s"]), flt(f["ang_codo_deg"])) for f in fs if flt(f["ang_codo_deg"]) is not None]
+    tramos, ini = [], 0
+    for i in range(len(pts)):
+        while pts[i][0] - pts[ini][0] > VENTANA_QUIETO:
+            ini += 1
+        ventana = [a for _, a in pts[ini:i + 1]]
+        quieto = max(ventana) - min(ventana) < RANGO_QUIETO and pts[i][0] - pts[ini][0] >= VENTANA_QUIETO * 0.8
+        if quieto and tramos and pts[ini][0] <= tramos[-1][1] + 0.2:
+            tramos[-1][1] = pts[i][0]
+        elif quieto:
+            tramos.append([pts[ini][0], pts[i][0]])
+    salida = []
+    for t0, t1 in tramos:
+        if t1 - t0 >= DURACION_QUIETO:
+            salida.append((t0, t1, statistics.median(a for t, a in pts if t0 <= t <= t1)))
+    return salida
+
+
+def comparar_goniometro(frames, ruta):
+    """Compara el ángulo del sistema con el goniómetro. Crea goniometro.csv si no existe."""
+    fs = [f for f in frames if f["etiqueta_real"] == "angulo_fijo" and f.get("estado") != "CALIBRACION"]
+    if not fs:
+        return None
+    if not os.path.exists(ruta):
+        with open(ruta, "w", newline="", encoding="utf-8") as f:
+            w = csv.writer(f)
+            w.writerow(["posicion", "flexion_goniometro_deg"])
+            for nombre in ("extension", "noventa", "flexion_maxima"):
+                w.writerow([nombre, ""])
+        print("[AVISO] Se creó goniometro.csv: anota la flexión que leyó el goniómetro en cada posición.")
+        return None
+    with open(ruta, encoding="utf-8") as f:
+        lecturas = [(r["posicion"], flt(r["flexion_goniometro_deg"])) for r in csv.DictReader(f)]
+    lecturas = [(n, g) for n, g in lecturas if g is not None]
+    tramos = tramos_quietos(fs)
+    if len(tramos) < len(lecturas):
+        print(f"[AVISO] Goniómetro: {len(lecturas)} lecturas pero solo {len(tramos)} tramos quietos de "
+              f"{DURACION_QUIETO:.0f} s o más.")
+        return None
+    tramos = sorted(sorted(tramos, key=lambda t: t[1] - t[0], reverse=True)[:len(lecturas)])
+    filas = []
+    for (nombre, flexion), (t0, t1, mediana) in zip(lecturas, tramos):
+        esperado = 180 - flexion
+        filas.append(OrderedDict(position=nombre, goniometer_flexion_deg=flexion, expected_theta_deg=esperado,
+                                 system_theta_deg=round(mediana, 1), error_deg=round(mediana - esperado, 1),
+                                 hold_s=round(t1 - t0, 1)))
+    errores = [abs(r["error_deg"]) for r in filas]
+    return OrderedDict(rows=filas, mean_absolute_error_deg=round(sum(errores) / len(errores), 1),
+                       max_absolute_error_deg=max(errores))
+
+
 def pct(x):
     return "---" if x is None else f"{100 * x:.1f}\\,\\%"
 
@@ -175,8 +257,10 @@ def main():
     # Series vistas (en reps o en frames) con su etiqueta real
     series = OrderedDict()
     for fila in frames + reps:
-        series.setdefault(clave_serie(fila), fila["etiqueta_real"])
+        if fila["etiqueta_real"] in ETIQUETAS and fila.get("estado") != "CALIBRACION":   # Ni ángulo fijo ni calibración
+            series.setdefault(clave_serie(fila), fila["etiqueta_real"])
     series = OrderedDict(sorted(series.items()))
+    reps = [f for f in reps if f["etiqueta_real"] in ETIQUETAS]
 
     rev, creado = leer_o_crear_revision(os.path.join(args.datos, "revision_series.csv"), series)
     if creado:
@@ -229,6 +313,7 @@ def main():
     m_check = matriz(True)
     met = metricas(m_principal["TP"], m_principal["FN"], m_principal["TN"], m_principal["FP"])
     met_check = metricas(m_check["TP"], m_check["FN"], m_check["TN"], m_check["FP"])
+    ic = metricas_ic(m_principal["TP"], m_principal["FN"], m_principal["TN"], m_principal["FP"])
 
     # ---------- Por etiqueta (Tabla 5) ----------
     tabla5 = OrderedDict()
@@ -252,12 +337,15 @@ def main():
             judged_incorrect=len(incorrectas),
             main_reason=motivo_principal(f["motivo"] for f in incorrectas),
             rate=(aciertos / total) if total else None,
+            rate_ci95=wilson(aciertos, total),
         )
 
     # ---------- Tiempos: fps, latencia, ida y vuelta ----------
     fps_series, lat = [], []
     fr_por_serie = OrderedDict()
     for f in frames:
+        if f.get("estado") == "CALIBRACION":            # (v2) La calibración no forma parte de ninguna serie
+            continue
         fr_por_serie.setdefault(clave_serie(f), []).append(f)
         lat.append(flt(f["latencia_proc_ms"]))
     for k, fs in fr_por_serie.items():
@@ -302,13 +390,30 @@ def main():
         fig.savefig(figura, dpi=200)
         plt.close(fig)
 
+    # ---------- (v2) Rango de movimiento medido y goniómetro ----------
+    angs = [flt(f["ang_codo_deg"]) for f in frames
+            if f["etiqueta_real"] == "correcta" and f.get("estado") != "CALIBRACION" and flt(f["ang_codo_deg"]) is not None]
+    rom = None
+    if angs:
+        angs.sort()
+        q = lambda p: angs[min(len(angs) - 1, int(round(p * (len(angs) - 1))))]
+        rom = OrderedDict(theta_p5_deg=round(q(0.05), 1), theta_p95_deg=round(q(0.95), 1),
+                          flexion_arc_deg=round(q(0.95) - q(0.05), 1),
+                          flexion_from_deg=round(180 - q(0.95), 1), flexion_to_deg=round(180 - q(0.05), 1))
+    calibraciones = []
+    for ruta in sorted(glob.glob(os.path.join(os.path.dirname(os.path.abspath(args.datos)), "calibraciones", "*.json"))):
+        with open(ruta, encoding="utf-8") as f:
+            calibraciones.append(json.load(f))
+    gonio = comparar_goniometro(frames, os.path.join(args.datos, "goniometro.csv"))
+
     # ---------- Salida: JSON, LaTeX y resumen ----------
     resultado = OrderedDict(
-        confusion_matrix=m_principal, metrics=met,
+        confusion_matrix=m_principal, metrics=met, metrics_ci95_wilson=ic,
         check_with_excluded_as_errors=OrderedDict(confusion_matrix=m_check, metrics=met_check),
         excluded=sum(1 for f in juzgadas if f["corte_video"] == "si"),
         missed=len(no_detectadas), extra_detections=len(falsas_alarmas),
         by_label=tabla5, timing=tiempos, review_file_created=creado,
+        measured_range_of_motion=rom, calibration=calibraciones, goniometer=gonio,
     )
     with open(os.path.join(salida, "resultados.json"), "w", encoding="utf-8") as f:
         json.dump(resultado, f, indent=2, ensure_ascii=False)
@@ -327,10 +432,18 @@ def main():
                    f"{r['judged_incorrect']} & {r['main_reason']} \\\\")
     tex += ["", "% Métricas (sin excluidas | con excluidas contadas como error)"]
     for nombre in met:
-        tex.append(f"% {nombre}: {pct(met[nombre])} | {pct(met_check[nombre])}")
-    tex.append("% Sensibilidad por tipo de error (especificidad para 'correcta')")
+        tex.append(f"% {nombre}: {pct(met[nombre])} (95 % CI {ic_txt(ic.get(nombre))}) | {pct(met_check[nombre])}")
+    tex.append("% Sensibilidad por tipo de error (especificidad para 'correcta'), con IC 95 % de Wilson")
     for et, r in tabla5.items():
-        tex.append(f"% {NOMBRE_EN[et]}: {pct(r['rate'])}")
+        tex.append(f"% {NOMBRE_EN[et]}: {pct(r['rate'])} (95 % CI {ic_txt(r['rate_ci95'])})")
+    if rom:
+        tex.append(f"% Rango medido (series correctas, p5-p95): flexion {rom['flexion_from_deg']}-{rom['flexion_to_deg']} deg")
+    if gonio:
+        tex += ["", "% Tabla del goniómetro: posición & goniómetro (flexión) & esperado θ & sistema θ & error"]
+        for r in gonio["rows"]:
+            tex.append(f"{r['position']} & {r['goniometer_flexion_deg']:.0f} & {r['expected_theta_deg']:.0f} & "
+                       f"{r['system_theta_deg']:.1f} & {r['error_deg']:+.1f} \\\\")
+        tex.append(f"% Error absoluto medio {gonio['mean_absolute_error_deg']} deg, máximo {gonio['max_absolute_error_deg']} deg")
     with open(os.path.join(salida, "tablas_latex.tex"), "w", encoding="utf-8") as f:
         f.write("\n".join(tex) + "\n")
 
@@ -351,7 +464,18 @@ def main():
         f"fps por serie: {mr(tiempos['fps'], 'fps', 1)}",
         f"Latencia de procesamiento: {mr(tiempos['processing_latency_ms'], 'ms')}",
         f"Ida y vuelta de órdenes: {mr(tiempos['command_round_trip_ms'], 'ms')} | no entregadas: {no_enviados}",
+        "IC 95 % (Wilson): " + ", ".join(f"{k} {ic_txt(v).replace(chr(92) + ',', ' ').replace(chr(92), '')}"
+                                         for k, v in ic.items()),
     ]
+    if rom:
+        resumen.append(f"Rango medido (series correctas, p5-p95): flexión {rom['flexion_from_deg']}-"
+                       f"{rom['flexion_to_deg']} grados (arco {rom['flexion_arc_deg']})")
+    for c in calibraciones:
+        resumen.append(f"Calibración {c['usuario']}: rango {c['flexion_max_deg']}-{c['extension_max_deg']} grados de θ, "
+                       f"INICIO {c['umbral_inicio_deg']}, META {c['umbral_meta_deg']}")
+    if gonio:
+        resumen.append(f"Goniómetro: error absoluto medio {gonio['mean_absolute_error_deg']} grados "
+                       f"(máximo {gonio['max_absolute_error_deg']})")
     if creado:
         resumen.append("PROVISIONAL: revision_series.csv recién creado; falta revisarlo con el video.")
     with open(os.path.join(salida, "resumen.txt"), "w", encoding="utf-8") as f:
