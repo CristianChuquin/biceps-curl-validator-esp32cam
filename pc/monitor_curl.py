@@ -1,6 +1,6 @@
 """
 =====================================================================
- MONITOR DE CURL DE BÍCEPS CON ESP32-CAM + MEDIAPIPE POSE  (v4.2)
+ MONITOR DE CURL DE BÍCEPS CON ESP32-CAM + MEDIAPIPE POSE  (v4.5)
 =====================================================================
  Qué hace este programa:
   1. Recibe el video del ESP32-CAM por WiFi con un lector propio
@@ -37,12 +37,21 @@
  v4: registro de datos y pantalla grande, Cristian Chuquín. Los criterios
      de clasificación y los umbrales NO cambian respecto a v3.
  v4.2: calibración por usuario y serie de ángulo fijo (goniómetro).
+ v4.3: opción --escala 1 para pantallas pequeñas (ventana de 480x320).
+ v4.4: MODO NORMAL por defecto: no pregunta el tipo de serie, no muestra la etiqueta
+       ni los botones de validación. Las etiquetas (correcta, balanceo, ...) solo
+       aparecen en MODO VALIDACIÓN (--validacion o --etiqueta). La etiqueta nunca
+       cambia el veredicto: solo se anota en los CSV para comparar después.
+       En modo normal no se guardan CSV (la demo no se mezcla con los datos de validación).
+ v4.5: la pantalla muestra también los INTENTOS (buenas + malas) y el mensaje final
+       los resume. Solo es pantalla: el conteo y los veredictos no cambian.
 
  Uso:
     python monitor_curl.py --reps 7 --brazo der --etiqueta correcta --usuario cristian --calibrar
 =====================================================================
 """
 import argparse    # Leer opciones de la línea de comandos (--ip, --reps, --brazo)
+import sys         # (v4.3) Leer --escala antes de calcular los tamaños de la pantalla
 import csv         # (v4) Guardar los datos en archivos CSV
 import json        # (v4.2) Guardar la calibración de cada usuario
 import math        # Funciones matemáticas
@@ -100,6 +109,15 @@ VENTANA = "Curl Monitor - ESP32-CAM"   # Título de la ventana
 # =====================================================================
 ESCALA_PANTALLA = 2      # La imagen de 480x320 se muestra al doble (960x640)
 LETRA = 1.0              # Multiplicador extra del tamaño de letra (sube a 1.2 si aún se ve pequeña)
+# (v4.3) --escala 1 muestra la ventana al tamaño original (unos 480x440), para pantallas de 1366x768.
+#        Se lee aquí porque los tamaños de los botones se calculan al cargar el programa.
+if "--escala" in sys.argv:
+    try:
+        ESCALA_PANTALLA = 1 if int(sys.argv[sys.argv.index("--escala") + 1]) <= 1 else 2
+    except (IndexError, ValueError):
+        pass
+# (v4.4) Modo validación: solo entonces se piden y se muestran las etiquetas de serie.
+MODO_VALIDACION = "--validacion" in sys.argv or any(a == "--etiqueta" or a.startswith("--etiqueta=") for a in sys.argv)
 CARPETA_DATOS = os.path.join(os.path.dirname(os.path.abspath(__file__)), "datos_validacion")
 CARPETA_CALIBRACION = os.path.join(os.path.dirname(os.path.abspath(__file__)), "calibraciones")
 # Etiqueta real de cada serie: lo que el participante VA a hacer (se anota ANTES)
@@ -622,7 +640,9 @@ class MonitorCurl:
         self.reps += 1
         if self.reps >= self.objetivo:
             self.terminado = True
-            self.mensaje(f"SERIE COMPLETA! {self.reps} reps", VERDE, duracion=999)
+            self.mensaje(f"SERIE COMPLETA! {self.reps} buenas, {self.malas} malas, {self.reps + self.malas} intentos",
+                         VERDE, duracion=999)
+            print(f"[RESUMEN] Buenas {self.reps}/{self.objetivo} | Malas {self.malas} | Intentos {self.reps + self.malas}")
             return ["ok", "done"]
         self.mensaje(f"BIEN! rep {self.reps}", VERDE)
         return ["ok"]
@@ -635,7 +655,7 @@ class MonitorCurl:
 # =====================================================================
 S = ESCALA_PANTALLA
 ALTO_FILA, MARGEN = 34 * S, 5 * S
-FILAS_BOTONES = 3
+FILAS_BOTONES = 3 if MODO_VALIDACION else 2   # (v4.4) La 3.ª fila (etiqueta, ángulo fijo) es solo de validación
 ALTO_BARRA = FILAS_BOTONES * ALTO_FILA + (FILAS_BOTONES + 1) * MARGEN   # Alto de la barra bajo el video
 
 
@@ -663,9 +683,10 @@ def calcular_botones(w, h, monitor, rotar_180, espejo):
          ("girar", f"Girar 180: {'SI' if rotar_180 else 'NO'}"),
          ("espejo", f"Espejo: {'SI' if espejo else 'NO'}"),
          ("calibrar", "Calibrar (C)")],
-        [("etiqueta", f"Etiqueta (tecla E): {NOMBRE_ETIQUETA[monitor.etiqueta]}"),
-         ("angulo", "Angulo fijo (G)")],
     ]
+    if MODO_VALIDACION:                                # (v4.4) Solo al validar
+        filas.append([("etiqueta", f"Etiqueta (tecla E): {NOMBRE_ETIQUETA[monitor.etiqueta]}"),
+                      ("angulo", "Angulo fijo (G)")])
     botones = []
     for i, fila in enumerate(filas):
         y1 = h + MARGEN + i * (ALTO_FILA + MARGEN)
@@ -759,6 +780,10 @@ def dibujar(frame, m, info, fps):
     L = S * LETRA
     poner(frame, f"REPS {m.reps}/{m.objetivo}", (10 * S, 32 * L), 0.9, BLANCO, 2)
     poner(frame, f"Malas: {m.malas}", (10 * S, 58 * L), 0.6, ROJO, 2)
+    # (v4.5) Intentos = buenas + malas, a la derecha de "Malas" (solo se muestra; no cambia nada del conteo)
+    x_int = 10 * S + tam_texto(f"Malas: {m.malas}", 0.6, 2)[0] + 14 * S
+    poner(frame, f"Intentos: {m.reps + m.malas}", (x_int, 58 * L), 0.6, BLANCO, 2,
+          ancho_max=max(40 * S, int(250 * S * LETRA) - x_int - 6 * S))
     nombre = "DERECHO" if m.lado == "der" else "IZQUIERDO"
     poner(frame, f"Brazo {nombre}   FPS {fps:.0f}", (10 * S, 80 * L), 0.5, BLANCO, 1)
     if info and info["en_rep"]:
@@ -768,11 +793,12 @@ def dibujar(frame, m, info, fps):
         poner(frame, "Balanceo: --", (10 * S, 100 * L), 0.5, GRIS, 1)
 
     # (v4) Serie y etiqueta real, arriba a la derecha (para que se vean en el video del celular)
-    texto = f"SERIE {m.serie}: {NOMBRE_ETIQUETA[m.etiqueta]}"
-    tw, th = tam_texto(texto, 0.6, 2)
-    x2 = w - 50 * S
-    cv2.rectangle(frame, (x2 - tw - 16 * S, 6 * S), (x2, 6 * S + th + 14 * S), (90, 60, 20), -1)
-    poner(frame, texto, (x2 - tw - 8 * S, 6 * S + th + 7 * S), 0.6, BLANCO, 2)
+    if MODO_VALIDACION:                                # (v4.4) En modo normal no se muestra
+        texto = f"SERIE {m.serie}: {NOMBRE_ETIQUETA[m.etiqueta]}"
+        tw, th = tam_texto(texto, 0.6, 2)
+        x2 = w - 50 * S
+        cv2.rectangle(frame, (x2 - tw - 16 * S, 6 * S), (x2, 6 * S + th + 14 * S), (90, 60, 20), -1)
+        poner(frame, texto, (x2 - tw - 8 * S, 6 * S + th + 7 * S), 0.6, BLANCO, 2)
 
     # Destello del borde (verde = bien, rojo = mal)
     if m.flash_color and time.time() < m.flash_hasta:
@@ -829,6 +855,9 @@ def main():
     ap.add_argument("--sin-datos", action="store_true", help="(v4) no guardar CSV (uso normal, sin validación)")
     ap.add_argument("--usuario", default="participante", help="(v4.2) nombre para guardar y cargar su calibración")
     ap.add_argument("--calibrar", action="store_true", help="(v4.2) calibrar al empezar (15 s de curls completos)")
+    ap.add_argument("--escala", type=int, choices=[1, 2], default=2, help="(v4.3) 1 = ventana pequeña (480x320), 2 = doble")
+    ap.add_argument("--validacion", action="store_true",
+                    help="(v4.4) modo validación: pregunta y muestra la etiqueta de cada serie (también se activa con --etiqueta)")
     args = ap.parse_args()
 
     objetivo = args.reps
@@ -837,9 +866,10 @@ def main():
             objetivo = int(input("¿Cuántas repeticiones vas a hacer? "))
         except ValueError:
             pass
-    etiqueta = args.etiqueta or pedir_etiqueta()
+    etiqueta = args.etiqueta or (pedir_etiqueta() if MODO_VALIDACION else "correcta")   # (v4.4)
 
-    registro = None if args.sin_datos else Registro(args.datos)
+    # (v4.4) Los CSV solo se guardan en modo validación: así la demo no mezcla datos con la validación.
+    registro = Registro(args.datos) if (MODO_VALIDACION and not args.sin_datos) else None
     esp = ESP32(args.ip, registro)
     while not esp.ping():                              # Espera hasta que el ESP32 responda
         print("No encuentro el ESP32-CAM. Revisa que:")
@@ -978,6 +1008,8 @@ def main():
             atajos = {ord("q"): "salir", ord("r"): "reiniciar", ord("+"): "mas", ord("-"): "menos",
                       ord("b"): "brazo", ord("v"): "girar", ord("h"): "espejo", ord("e"): "etiqueta",
                       ord("c"): "calibrar", ord("g"): "angulo"}
+            if not MODO_VALIDACION:                    # (v4.4) Sin etiquetas fuera de la validación
+                atajos.pop(ord("e")); atajos.pop(ord("g"))
             if k in atajos:
                 ejecutar(atajos[k])
             if cv2.getWindowProperty(VENTANA, cv2.WND_PROP_VISIBLE) < 1:   # Se cerró con la X
