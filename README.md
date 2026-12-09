@@ -51,7 +51,7 @@ A repetition is **correct only if every criterion is met**. Half repetitions are
 
 The buzzer used here is **active**, so every beep has the buzzer's own fixed pitch and the patterns differ in the number and length of the beeps. The frequencies written in the firmware (high beep, low beeps, rising 3-note melody) are only played with a passive buzzer (`#define BUZZER_PASIVO 1`).
 
-The feedback is **non-blocking**: each pattern is a table of steps (LED state, buzzer tone, duration) that `loop()` advances with `millis()`, so the main loop never waits inside a `delay()`. Commands arriving while a pattern plays wait in the FreeRTOS queue (8 events) and play in order; none is lost. The timing of every pattern is the same as in the original blocking version (start 640 ms, correct 800 ms, incorrect 1260 ms, set complete 2080 ms).
+The firmware plays each pattern in `loop()` with fixed `delay()` calls. Commands that arrive while a pattern plays wait in the FreeRTOS queue (8 events) and play in order, so none is lost. Pattern durations: start 640 ms, correct 800 ms, incorrect 1260 ms, set complete 2080 ms.
 
 ## Hardware
 
@@ -70,8 +70,6 @@ The feedback is **non-blocking**: each pattern is a table of steps (LED state, b
 Power and pin notes:
 - The ESP32-CAM is fed at 5 V from the 5V pin of the NodeMCU ESP-32S, which is powered through its USB-C cable; red and black alligator clips carry 5 V and GND (common ground). The firmware disables the brownout reset because the Wi-Fi transmit peaks can briefly pull the supply down; a weak supply therefore shows up as a frozen or missing video stream rather than a reset.
 - GPIO 13, 14 and 15 are shared with the microSD slot of the ESP32-CAM: **leave the microSD slot empty**.
-| Laptop (Windows 11) | Pose estimation and user interface |
-| 3 kg dumbbell, neon lime coating | Load (the analysis does not depend on the weight) |
 
 ![Operating circuit](docs/wiring_operating_circuit.svg)
 
@@ -99,49 +97,68 @@ Power and pin notes:
 ```bash
 pip install -r pc/requirements.txt   # Python 3.11 or 3.12; mediapipe is pinned to 0.10.21
 # connect the laptop to the Wi-Fi network "CurlMonitor" (password set in the firmware)
-python pc/monitor_curl.py --reps 7 --brazo der --etiqueta correcta --usuario cristian --calibrar
+python pc/monitor_curl.py --reps 7 --brazo der                       # normal mode
+python pc/monitor_curl.py --reps 7 --brazo der --etiqueta correcta   # validation mode
 ```
-Options: `--ip` (default 192.168.4.1), `--reps` (target repetitions), `--brazo auto|izq|der` (arm to track), `--etiqueta correcta|balanceo|codo_separado|rapida|media_rep` (true label of the first set; asked in the console if omitted), `--datos` (folder for the CSV files), `--sin-datos` (do not save data), `--usuario` (name under which the calibration is saved and loaded), `--calibrar` (calibrate at start).
-Keyboard: `q` quit · `r` new set · `e` next label (also opens a new set) · `c` calibrate · `g` fixed-angle set · `+`/`−` target reps · `b` arm · `v` rotate 180° · `h` mirror.
+Options: `--ip` (default 192.168.4.1), `--reps` (target of correct repetitions; asked in the console if omitted), `--brazo auto|izq|der` (arm to track), `--escala 1` (smaller window for small screens), `--etiqueta correcta|balanceo|codo_separado|rapida|media_rep` (validation mode: label of the first set), `--validacion` (validation mode, label asked in the console), `--datos` (folder for the CSV files), `--sin-datos` (do not save data).
+Keyboard: `q` quit · `r` new set · `+`/`−` target reps · `b` arm · `v` rotate 180° · `h` mirror · in validation mode, `e` next label (also opens a new set).
 
-### Per-user calibration (v4.2)
-With `--calibrar`, the **Calibrar** button or the `c` key, the person performs slow, full curls for 15 s. The monitor takes the 5th and 95th percentiles of the elbow angle as that person's flexion and extension, and stores them with the resulting lines in `pc/calibraciones/<usuario>.json`, which is loaded again whenever the monitor starts with the same `--usuario`. The START line becomes `min(140°, extension − 10°)` and the TARGET line `max(65°, flexion + 10°)`: calibration can only **relax** the factory lines for a person who cannot reach them, never make them stricter, and it is rejected if the two lines end up less than 40° apart. After calibrating, nothing is judged until the arm returns to START. The lines in force are written to every row of `reps_*.csv`.
+### Normal and validation modes (v4.4)
+- **Normal mode** (default): no set label is asked or shown and no data are saved. This is the mode for demonstrations.
+- **Validation mode** (`--etiqueta …` or `--validacion`): each set carries the label of the error performed on purpose, the label is shown on screen and the CSV files below are written.
 
-### Fixed-angle set for the goniometer check (v4.2)
-The **Angulo fijo** button or the `g` key opens a set labelled `angulo_fijo` in which no repetition is judged. The participant holds each position (full extension, 90° and maximum flexion) for about 5 s while a helper measures the elbow with a goniometer and writes the readings (flexion, 0° = full extension) in `pc/datos_validacion/goniometro.csv`. The analysis script finds the still periods (elbow angle changing less than 4° for at least 2 s) and compares their median with 180° − the goniometer reading.
+### On-screen counters (v4.5)
+The screen shows three counters: **REPS** (correct repetitions / target), **Malas** (incorrect repetitions) and **Intentos** (attempts = correct + incorrect). Only a correct repetition advances the target, so a set ends, with *SERIE COMPLETA!* and the `/done` pattern, when the target number of correct repetitions is reached; for example, a target of 100 can close with 100 correct, 47 incorrect and 147 attempts. The final message and the console summarise the three numbers.
+
+The code still contains two optional tools from v4.2 that were not used in the validation: a per-user calibration (`--usuario`, `--calibrar`, key `c`) and a fixed-angle set (key `g`). They are described in the header of `pc/monitor_curl.py`.
 
 ### Data logging for validation (v4)
-Each session writes three CSV files to `pc/datos_validacion/` (never overwritten; every row is flushed to disk at once):
+In validation mode, each session writes three CSV files to `pc/datos_validacion/` (never overwritten; every row is flushed to disk at once):
 
 | File | One row per | Main columns |
 |---|---|---|
 | `reps_*.csv` | repetition | set, true label (chosen **before** the set), minimum elbow angle, maximum trunk sway, maximum elbow drift, duration, verdict, reason, live warning, video gap during the repetition, how it ended, START and TARGET lines in force |
-| `frames_*.csv` | processed image | elbow angle, trunk sway, elbow drift, state (`CALIBRACION` during calibration), processing latency (JPEG arrival → verdict) |
+| `frames_*.csv` | processed image | elbow angle, trunk sway, elbow drift, state, processing latency (JPEG arrival → verdict) |
 | `comandos_*.csv` | command to the ESP32 | event, round-trip time from the verdict to the ESP32 reply (includes waiting in the PC send queue) |
 
-The display is shown at twice the stream size with larger text (`ESCALA_PANTALLA`, `LETRA`). Pose estimation still runs on the original 480×320 image, and **the classification rules and factory thresholds are unchanged from v3**; v4.2 only adds the optional per-user calibration and the fixed-angle set.
+The display is shown at twice the stream size with larger text (`ESCALA_PANTALLA`, `LETRA`). Pose estimation still runs on the original 480×320 image, and **the classification rules and thresholds are unchanged from v3**; versions 4 to 4.5 only add the display, the counters, the two modes and the data logging.
 
 ### Analysis of the validation data
 ```bash
 python pc/analizar_validacion.py --datos pc/datos_validacion
 ```
-Reads every `reps_*`, `frames_*` and `comandos_*` file in the folder and writes to `<datos>/resultados/`: the confusion matrix and metrics (positive class = incorrect repetition; sensitivity, specificity, accuracy, F1), results by label, sensitivity per error type, frame rate per set, processing latency and command round-trip time (median and range), a figure of elbow angle versus time for one set of each label, 95 % Wilson confidence intervals of every proportion, the measured range of motion (5th–95th percentiles of the elbow angle in the correct sets), the stored calibrations and, if `goniometro.csv` is filled in, the error of the elbow angle against the goniometer. Repetitions with a video gap (`corte_video = si`) are excluded and reported; the metrics are repeated with them counted as errors.
+Reads every `reps_*`, `frames_*` and `comandos_*` file in the folder and writes to `<datos>/resultados/`: the confusion matrix and metrics (positive class = incorrect repetition; sensitivity, specificity, accuracy, F1), results by label, sensitivity per error type, frame rate per set, processing latency and command round-trip time (median and range), a figure of elbow angle versus time for one set of each label, 95 % Wilson confidence intervals of every proportion and the measured range of motion (5th–95th percentiles of the elbow angle in the correct sets). Repetitions with a video gap (`corte_video = si`) are excluded and reported; the metrics are repeated with them counted as errors.
 
 What the participant **actually** did comes from the phone video, not from the CSV. On the first run the script creates `revision_series.csv` (one row per set: repetitions performed, default 7, and CSV repetition numbers that were extra detections). Fill it in from the video and run the script again. A repetition performed but not detected counts against the system; an extra detection is reported as a false alarm, outside the matrix.
+
+## Validation (9 December 2026)
+Seven sets with a target of 7 correct repetitions each. In the three correct sets every attempt was performed correctly; in each of the four error sets (trunk sway, elbow drift, too fast, half repetition) wrong repetitions were interspersed on purpose following a sequence fixed in advance. Counts read from the monitor screen at the end of each set (the sets were not filmed):
+
+| Set | Label | Planned wrong | REPS | Malas | Intentos |
+|---|---|---:|---|---:|---:|
+| 1 | Correct | 0 | 7/7 | 0 | 7 |
+| 2 | Trunk sway | 11 | 7/7 | 11 | 18 |
+| 3 | Elbow drift | 18 | 7/7 | 18 | 25 |
+| 4 | Too fast | 8 | 7/7 | 8 | 15 |
+| 5 | Half repetition | 14 | 7/7 | 14 | 21 |
+| 6 | Correct | 0 | 7/7 | 0 | 7 |
+| 7 | Correct | 0 | 7/7 | 0 | 7 |
+
+Confusion matrix by attempt (positive = incorrect repetition): TP 51, FN 0, FP 0, TN 49. Sensitivity 100 % (95 % Wilson CI 93.0–100 %), specificity 100 % (92.7–100 %), one participant, deliberate and clearly performed errors.
 
 Frame the camera so that **shoulder, elbow, wrist and hip** of the working arm are visible (`http://192.168.4.1/` shows a framing page).
 
 ## Known limitations
 - 2-D analysis from a single camera: the measured angle depends on the camera position.
 - About 10 frames per second on the ESP32-CAM stream.
-- Factory thresholds are the same for everyone; the per-user calibration only relaxes them for a person with a smaller range of motion.
-- Firmware v1 played the feedback patterns with blocking `delay()` calls (up to 650 ms); the current firmware is non-blocking (same patterns and timing).
+- Thresholds are the same for everyone; they are not adjusted to each person's range of motion.
+- The firmware plays the feedback patterns with blocking `delay()` calls (up to 650 ms); verdicts are queued, so none is lost.
 - v3 did not save data and showed *"codo pegado al cuerpo"* when the elbow moved away from the trunk; v4 saves the CSV files above and shows *"pega el codo al cuerpo"* ("keep the elbow close to the body").
 
 ## Repository layout
 ```
 firmware/curl_esp32cam/curl_esp32cam.ino   ESP32-CAM firmware (Arduino, ESP32 core 3.x)
-pc/monitor_curl.py                         Pose monitor (Python, OpenCV, MediaPipe); v4 adds CSV logging
+pc/monitor_curl.py                         Pose monitor v4.5 (Python, OpenCV, MediaPipe): counters, normal/validation modes, CSV logging
 pc/analizar_validacion.py                  Analysis of the validation CSV files (matrix, metrics, timing, figure)
 pc/requirements.txt                        Python dependencies
 docs/                                      Figures: architecture, wiring, elbow-angle thresholds, dumbbell
@@ -154,4 +171,4 @@ LICENSE                                    MIT License
 - Espressif Systems. *Arduino core for the ESP32*. https://github.com/espressif/arduino-esp32
 
 ## License
-Released under the [MIT License](LICENSE). The firmware and the pose monitor are the work of **Luis Tobar** (Bioelectronics Laboratory, Yachay Tech) and are published with his authorisation; please keep this attribution if you reuse them. Version 4 of the monitor (CSV logging and large display), the non-blocking feedback in the firmware and the analysis script were added by Cristian Chuquin.
+Released under the [MIT License](LICENSE). The firmware and the pose monitor are the work of **Luis Tobar** (Bioelectronics Laboratory, Yachay Tech) and are published with his authorisation; please keep this attribution if you reuse them. Versions 4 to 4.5 of the monitor (CSV logging, large display, normal and validation modes, on-screen counters) and the analysis script were added by Cristian Chuquin.
